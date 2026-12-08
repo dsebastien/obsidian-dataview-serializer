@@ -514,6 +514,8 @@ export class DataviewSerializerPlugin extends Plugin {
      */
     private requeueAfterIndex(file: TFile): void {
         if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
+            // Deleted or moved: nothing to queue, and no timer kept for it
+            this.indexWaitList.forget(file.path)
             return
         }
         this.nextPossibleUpdates.delete(file.path)
@@ -563,7 +565,8 @@ export class DataviewSerializerPlugin extends Plugin {
 
     /** Arm the fallback timer for the next note whose wait ends, if none is armed */
     private scheduleIndexWaitFallback(): void {
-        if (this.indexWaitTimer !== null) {
+        // Automatic updates are off (setting, device disable, unload)
+        if (this.indexWaitTimer !== null || this.modifyEventRef === null) {
             return
         }
         const deadline = this.indexWaitList.nextDeadline()
@@ -1270,6 +1273,9 @@ export class DataviewSerializerPlugin extends Plugin {
     override onunload() {
         applyQueryTextVisibility(this.getWindowBodies(), false)
         this.renameQueryUpdater.stop()
+        // A pending fallback must not run on an unloaded instance (#103)
+        this.clearIndexWaitFallback()
+        this.indexWaitList.takeAll()
     }
 
     /**
@@ -1746,6 +1752,7 @@ export class DataviewSerializerPlugin extends Plugin {
             this.dataviewIndexReadyEventRef = null
         }
         this.clearIndexWaitFallback()
+        this.indexWaitList.takeAll()
 
         log('Event handlers unregistered for automatic updates', 'debug')
     }
