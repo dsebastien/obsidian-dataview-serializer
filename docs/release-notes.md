@@ -1,5 +1,11 @@
 # Release Notes
 
+## 3.9.1 (2026-12-08)
+
+### Bug Fixes
+
+* **plugin:** wait for Dataview to index a note before serializing its queries
+
 ## 3.9.0 (2026-11-24)
 
 ### Features

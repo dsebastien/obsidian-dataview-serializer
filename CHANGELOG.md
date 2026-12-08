@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.9.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.9.0...3.9.1) (2026-12-08)
+
+### Bug Fixes
+
+* **plugin:** wait for Dataview to index a note before serializing its queries ([f499cfc](https://github.com/dsebastien/obsidian-dataview-serializer/commit/f499cfc9dab7db429bb207f7e3257c00c4134321)), closes [#103](https://github.com/dsebastien/obsidian-dataview-serializer/issues/103)
+
 ## [3.9.0](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.8.0...3.9.0) (2026-11-24)
 
 ### Features
@@ -426,6 +432,7 @@ six command ids unchanged, and data.json byte-identical afterwards.
 ## [1.0.2](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.1...1.0.2) (2024-05-14)
 ## [1.0.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.0...1.0.1) (2024-05-14)
 ## 1.0.0 (2024-05-13)
+
 
 
 
