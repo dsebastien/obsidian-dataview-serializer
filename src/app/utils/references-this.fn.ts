@@ -20,6 +20,9 @@ export const referencesThis = (query: string): boolean => {
         .replace(/!?\[\[[^\]]*\]\]/g, ' ')
         // Tags
         .replace(/#[^\s,()[\]"]+/g, ' ')
-    // Dataview names can hold letters of any script, digits, `_` and `-`
-    return /(^|[^\p{L}\p{N}_.$-])this(?![\p{L}\p{N}_$-])/u.test(withoutLiterals)
+    // Dataview names can hold letters of any script, digits, `_` and `-`;
+    // a `-` with no name character before it is a minus sign (`-this.min`)
+    return /(?:^|[^\p{L}\p{N}_.$-]|(?<![\p{L}\p{N}_])-)this(?![\p{L}\p{N}_$-])/u.test(
+        withoutLiterals
+    )
 }

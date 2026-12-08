@@ -40,6 +40,8 @@ describe('referencesThis', () => {
         expect(referencesThis('LIST WHERE this-x = 1')).toBe(false)
         expect(referencesThis('LIST WHERE éthis = 1')).toBe(false)
         expect(referencesThis('LIST WHERE !this.done')).toBe(true)
+        expect(referencesThis('LIST WHERE x > -this.min')).toBe(true)
+        expect(referencesThis('LIST WHERE x>-this.min')).toBe(true)
     })
 
     it('ignores the current-note link [[]]', () => {

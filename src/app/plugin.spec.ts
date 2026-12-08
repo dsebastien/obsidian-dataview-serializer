@@ -939,6 +939,36 @@ describe('DataviewSerializerPlugin automatic updates wait for the Dataview index
         expect(plugin.indexWaitList.has(note.path)).toBe(false)
     })
 
+    it('forgets a waiting note that was deleted when its wait ends', async () => {
+        const { plugin, event, clock, scheduleUpdate } = createQueue(previousBlock(thisQuery))
+        await event()
+        Object.assign(plugin.app.vault, { getAbstractFileByPath: () => null })
+
+        clock.now = INDEX_WAIT_FALLBACK_MS
+        plugin.retryExpiredIndexWaits()
+
+        expect(plugin.indexWaitList.size).toBe(0)
+        expect(scheduleUpdate).not.toHaveBeenCalled()
+    })
+
+    it('arms the fallback timer only while automatic updates are on', async () => {
+        const { plugin, event } = createQueue(previousBlock(thisQuery))
+        await event()
+        // The real method, not the harness stub
+        const arm = (): void =>
+            DataviewSerializerPlugin.prototype['scheduleIndexWaitFallback'].call(plugin)
+
+        Object.assign(plugin, { indexWaitTimer: null, modifyEventRef: null })
+        arm()
+        expect(plugin['indexWaitTimer']).toBeNull()
+
+        Object.assign(plugin, { modifyEventRef: { name: 'modify' } })
+        arm()
+        expect(plugin['indexWaitTimer']).not.toBeNull()
+        plugin['clearIndexWaitFallback']()
+        expect(plugin['indexWaitTimer']).toBeNull()
+    })
+
     it('keeps a once-and-eject query reading `this` while the note is not indexed', async () => {
         const content = `<!-- QueryToSerializeOnceAndEject: ${thisQuery} -->\n`
         const { plugin, state, note } = createQueue(content)
