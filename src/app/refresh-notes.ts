@@ -59,6 +59,10 @@ export const UNSETTLED_MESSAGE =
 export const DUPLICATE_QUERY_SKIP_REASON =
     'The same query appears earlier in the note; only its first copy is serialized, so this copy kept its previous output'
 
+/** Reason given for a query that reads `this` while Dataview has not indexed its note yet */
+export const NOT_INDEXED_SKIP_REASON =
+    'The query reads this note through `this`, and Dataview has not indexed the note yet; the previous output was kept'
+
 /** Reason given for a DataviewJS query left alone while DataviewJS support is off */
 export const DATAVIEWJS_OFF_SKIP_REASON = 'DataviewJS support is off; the previous output was kept'
 
@@ -133,6 +137,32 @@ const dataviewIndexOf = (dataviewApi: object): object | null => {
     return isObject(index) ? index : null
 }
 
+/** The pages of the Dataview index (`index.pages`, a map keyed by path), when readable */
+const pagesOf = (dataviewApi: object): { get(path: string): unknown } | null => {
+    const index = dataviewIndexOf(dataviewApi)
+    if (!index || !('pages' in index)) {
+        return null
+    }
+    const pages: unknown = index.pages
+    if (!isObject(pages) || !('get' in pages) || typeof pages.get !== 'function') {
+        return null
+    }
+    return pages as { get(path: string): unknown }
+}
+
+/**
+ * Whether Dataview has a page for the note (any version). Until it has one,
+ * `this` in the note's queries is an empty page.
+ * Read defensively: a Dataview without `index.pages` counts as indexed.
+ *
+ * @param dataviewApi the Dataview API
+ * @param path the vault path of the note
+ */
+export const isNoteIndexed = (dataviewApi: object, path: string): boolean => {
+    const lookup = pagesOf(dataviewApi)
+    return lookup === null || lookup.get(path) !== undefined
+}
+
 /**
  * Whether Dataview has finished indexing the vault. Just after startup its
  * index is partial, and queries run then return lists with missing rows.
@@ -174,15 +204,10 @@ const toMillis = (value: unknown): number | null => {
  * @param files the Markdown files of the vault
  */
 export const findStaleIndexedPaths = (dataviewApi: object, files: readonly TFile[]): string[] => {
-    const index = dataviewIndexOf(dataviewApi)
-    if (!index || !('pages' in index)) {
+    const lookup = pagesOf(dataviewApi)
+    if (!lookup) {
         return []
     }
-    const pages: unknown = index.pages
-    if (!isObject(pages) || !('get' in pages) || typeof pages.get !== 'function') {
-        return []
-    }
-    const lookup = pages as { get(path: string): unknown }
 
     const stale: string[] = []
     for (const file of files) {

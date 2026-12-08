@@ -15,6 +15,7 @@ import {
     findStaleIndexedPaths,
     indexWaitTimeout,
     isDataviewIndexReady,
+    isNoteIndexed,
     requestIndexReload,
     runNoteRefresh,
     unresolvedSkipReason,
@@ -169,6 +170,26 @@ describe('findStaleIndexedPaths', () => {
         expect(findStaleIndexedPaths(index({ 'A.md': { mtime: 'x' } }), files)).toEqual([])
         // A file without stat
         expect(findStaleIndexedPaths(index({}), [createFile('A.md')])).toEqual([])
+    })
+})
+
+describe('isNoteIndexed', () => {
+    const index = (pages: Record<string, unknown>) => ({
+        index: { initialized: true, pages: new Map(Object.entries(pages)) }
+    })
+
+    it('is true when Dataview has a page for the note, whatever its version', () => {
+        expect(isNoteIndexed(index({ 'A.md': { mtime: 1 } }), 'A.md')).toBe(true)
+    })
+
+    it('is false for a note Dataview has not indexed yet', () => {
+        expect(isNoteIndexed(index({ 'A.md': { mtime: 1 } }), 'New.md')).toBe(false)
+    })
+
+    it('counts every note as indexed when it cannot read the pages (older Dataview)', () => {
+        expect(isNoteIndexed({}, 'A.md')).toBe(true)
+        expect(isNoteIndexed({ index: { initialized: true } }, 'A.md')).toBe(true)
+        expect(isNoteIndexed({ index: { pages: {} } }, 'A.md')).toBe(true)
     })
 })
 
