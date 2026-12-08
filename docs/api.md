@@ -170,6 +170,6 @@ Outcomes (with several passes: the last pass's, and `updated` if any pass wrote)
 
 `writes` is how many times this call wrote the note's file: 0 when never, up to 3 with several passes, also when the final outcome is `failed`. Each write fires one file event.
 
-`skipped` lists the queries left untouched on purpose, which keep their previous output: a query whose FROM source does not exist (see **Skip queries that reference missing notes or folders** in [Configuration](configuration.md#general-settings)), a DataviewJS query while DataviewJS support is off, or a later copy of a query. A note can be `updated` or `unchanged` and still have skipped queries: check `skipped` when every query must have run.
+`skipped` lists the queries left untouched on purpose, which keep their previous output: a query whose FROM source does not exist (see **Skip queries that reference missing notes or folders** in [Configuration](configuration.md#general-settings)), a DataviewJS query while DataviewJS support is off, a later copy of a query, or a query that uses `this` while Dataview has no page for its note yet. A note can be `updated` or `unchanged` and still have skipped queries: check `skipped` when every query must have run.
 
 `resolvedPath` is the vault path of the note the entry is about (`null` for `not-found` and `not-run`). Two entries with the same path are processed once and both show that note.

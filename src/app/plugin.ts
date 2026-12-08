@@ -108,6 +108,8 @@ import { serializeDataviewJSQuery } from './utils/serialize-dataviewjs-query.fn'
 import { isDisabledOnDevice, setDisabledOnDevice } from './utils/device-disabled'
 import { applyQueryTextVisibility } from './utils/query-text-visibility'
 import { findUnresolvedFromSources } from './utils/extract-from-sources.fn'
+import { referencesThis } from './utils/references-this.fn'
+import { nextDeferral, planIndexDeferrals } from './index-deferral'
 import { RenameQueryUpdater } from './rename-query-updater'
 import { QueryValidator } from './query-validator'
 import { QueryValidationModal } from './ui/query-validation-modal'
@@ -117,6 +119,8 @@ import {
     DUPLICATE_QUERY_SKIP_REASON,
     createMarkdownFileResolver,
     findStaleIndexedPaths,
+    isNoteIndexed,
+    NOT_INDEXED_SKIP_REASON,
     isDataviewIndexReady,
     requestIndexReload,
     runNoteRefresh,
@@ -157,6 +161,12 @@ interface FileProcessingResult {
      * note or folder (see `skipQueriesWithUnresolvedReferences`).
      */
     skipped: SkippedQuery[]
+    /**
+     * A query reading `this` was left untouched because Dataview had not
+     * indexed the note yet (see `skipIfNotIndexed`). Automatic updates retry
+     * the note later.
+     */
+    awaitingIndex?: boolean
 }
 
 /**
@@ -357,6 +367,11 @@ export class DataviewSerializerPlugin extends Plugin {
      */
     recentlyUpdatedFiles: Set<TAbstractFile> = new Set<TAbstractFile>()
     /**
+     * Notes put back in the queue because Dataview had not indexed them at
+     * their saved version, and how many times (see `index-deferral.ts`)
+     */
+    indexDeferrals: Map<string, number> = new Map<string, number>()
+    /**
      * Event handler references for create, modify, rename events
      * Stored to allow unregistering when automatic updates are disabled
      */
@@ -552,6 +567,36 @@ export class DataviewSerializerPlugin extends Plugin {
     }
 
     /**
+     * When the query reads its note through `this` and Dataview has no page
+     * for the note yet, leave the query untouched: `this` would be an empty
+     * page, and a filter such as `contains(cast, this.file.name)` would match
+     * every note. The note is flagged so automatic updates retry it later.
+     * Reference: https://github.com/dsebastien/obsidian-dataview-serializer/issues/103
+     *
+     * @returns true when the query must be skipped
+     */
+    private skipIfNotIndexed(
+        query: string,
+        result: FileProcessingResult,
+        run: RunContext
+    ): boolean {
+        const dataviewApi = this.dataviewApi
+        if (!dataviewApi || !referencesThis(query) || isNoteIndexed(dataviewApi, result.filePath)) {
+            return false
+        }
+
+        result.awaitingIndex = true
+        if (run.refreshMode) {
+            run.otherSkipped.push({ query, reason: NOT_INDEXED_SKIP_REASON })
+        }
+        log(
+            `Skipped a query in [${result.filePath}]: it reads \`this\` and Dataview has not indexed the note yet. The previous result was kept. Query: "${query}"`,
+            'debug'
+        )
+        return true
+    }
+
+    /**
      * Serialize the queries of every Markdown file in the "Folders to scan"
      * scope (the whole vault when that list is empty).
      *
@@ -609,14 +654,67 @@ export class DataviewSerializerPlugin extends Plugin {
      */
     async processRecentlyUpdatedFiles(): Promise<void> {
         const allErrors: Array<{ filePath: string; error: { message: string; query: string } }> = []
-        const filesToProcess = [...this.recentlyUpdatedFiles]
+        const updatedFiles = [...this.recentlyUpdatedFiles]
         this.recentlyUpdatedFiles.clear()
 
+        // Notes Dataview has not indexed at their saved version wait for the
+        // next debounce: their queries would read an outdated or empty `this` (#103)
+        const dataviewApi = this.dataviewApi
+        const stalePaths = new Set(
+            dataviewApi
+                ? findStaleIndexedPaths(
+                      dataviewApi,
+                      updatedFiles.filter(
+                          (file): file is TFile =>
+                              file instanceof TFile && file.extension === MARKDOWN_FILE_EXTENSION
+                      )
+                  )
+                : []
+        )
+        const plan = planIndexDeferrals(updatedFiles, stalePaths, this.indexDeferrals)
+        for (const file of plan.defer) {
+            this.recentlyUpdatedFiles.add(file)
+        }
+        if (dataviewApi) {
+            for (const file of plan.reindex) {
+                if (file instanceof TFile) {
+                    requestIndexReload(dataviewApi, file)
+                }
+            }
+        }
+        for (const file of plan.givenUp) {
+            log(
+                `Dataview has still not indexed [${file.path}] at its saved version; processing it anyway`,
+                'debug'
+            )
+        }
+        const givenUp = new Set(plan.givenUp)
+
         const results = await processInBatches(
-            filesToProcess,
+            plan.process,
             (file) => this.processFile(file),
             5 // Process 5 files concurrently
         )
+
+        // A run that skipped a query reading `this` (note not indexed yet) is
+        // retried later, within the same cap; any other run clears the count
+        plan.process.forEach((file, i) => {
+            const result = results[i]
+            if (result?.awaitingIndex && !givenUp.has(file)) {
+                const decision = nextDeferral(file.path, this.indexDeferrals)
+                if (decision !== 'give-up') {
+                    this.recentlyUpdatedFiles.add(file)
+                    if (decision === 'defer-and-reindex' && dataviewApi && file instanceof TFile) {
+                        requestIndexReload(dataviewApi, file)
+                    }
+                }
+                return
+            }
+            this.indexDeferrals.delete(file.path)
+        })
+        if (this.recentlyUpdatedFiles.size > 0) {
+            this.scheduleUpdate()
+        }
 
         const skipped: SkippedQuery[] = []
         for (const result of results) {
@@ -1871,6 +1969,12 @@ export class DataviewSerializerPlugin extends Plugin {
                     continue
                 }
 
+                // A query reading `this` before Dataview indexed the note sees
+                // an empty page: keep the previous output (#103)
+                if (this.skipIfNotIndexed(foundQuery, result, run)) {
+                    continue
+                }
+
                 // Refresh API: whatever it does with this query, it checks what
                 // follows the definition before writing (see checkPlacement)
                 const placement: Placement | undefined = refreshMode
@@ -2300,6 +2404,11 @@ export class DataviewSerializerPlugin extends Plugin {
             // Same rule as block queries: an expression with a FROM clause
             // referencing a missing note or folder keeps its previous output
             if (this.skipIfUnresolved(expression, result)) {
+                continue
+            }
+
+            // Same rule as block queries for `this` before indexing (#103)
+            if (this.skipIfNotIndexed(expression, result, run)) {
                 continue
             }
 
