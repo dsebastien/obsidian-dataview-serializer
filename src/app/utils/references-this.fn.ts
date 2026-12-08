@@ -7,7 +7,7 @@
  * `contains(cast, this.file.name)` can match every note of the vault.
  *
  * `this` inside a string (`"this"`), a link (`[[this]]`), a tag (`#this`) or
- * as part of a longer name (`thistle`, `file.this`) does not count.
+ * as part of a longer name (`thistle`, `is-this`, `file.this`) does not count.
  * `[[]]` does not count either: Dataview resolves it from the note's path.
  *
  * Pure: no Obsidian API, so it can be unit tested in isolation.
@@ -20,5 +20,6 @@ export const referencesThis = (query: string): boolean => {
         .replace(/!?\[\[[^\]]*\]\]/g, ' ')
         // Tags
         .replace(/#[^\s,()[\]"]+/g, ' ')
-    return /(^|[^\w.$])this(?![\w$])/.test(withoutLiterals)
+    // Dataview names can hold letters of any script, digits, `_` and `-`
+    return /(^|[^\p{L}\p{N}_.$-])this(?![\p{L}\p{N}_$-])/u.test(withoutLiterals)
 }

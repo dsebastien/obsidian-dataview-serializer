@@ -36,6 +36,10 @@ describe('referencesThis', () => {
         expect(referencesThis('LIST WHERE thistle = 1')).toBe(false)
         expect(referencesThis('LIST WHERE file.this = 1')).toBe(false)
         expect(referencesThis('LIST WHERE is_this = 1')).toBe(false)
+        expect(referencesThis('LIST WHERE is-this = 1')).toBe(false)
+        expect(referencesThis('LIST WHERE this-x = 1')).toBe(false)
+        expect(referencesThis('LIST WHERE éthis = 1')).toBe(false)
+        expect(referencesThis('LIST WHERE !this.done')).toBe(true)
     })
 
     it('ignores the current-note link [[]]', () => {

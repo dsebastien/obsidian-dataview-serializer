@@ -3,7 +3,7 @@ import { add, sub } from 'date-fns'
 import { DataviewSerializerPlugin } from './plugin'
 import { TFile } from 'obsidian'
 import { createDefaultSettings } from './types/plugin-settings.intf'
-import { MAX_INDEX_DEFERRALS } from './index-deferral'
+import { INDEX_WAIT_FALLBACK_MS, IndexWaitList } from './index-wait-list'
 
 /**
  * Harness for `shouldFileBeIgnored`.
@@ -277,6 +277,19 @@ const createProcessor = (options: ProcessHarnessOptions) => {
         existingLinks.includes(linkpath) ? createFile(`${linkpath}.md`) : null
     )
 
+    // The Dataview API: tests can give it an index afterwards
+    const dataviewApi: Record<string, unknown> = {
+        tryQueryMarkdown,
+        ...(options.indexedPaths
+            ? {
+                  index: {
+                      initialized: true,
+                      pages: new Map(options.indexedPaths.map((path) => [path, {}]))
+                  }
+              }
+            : {})
+    }
+
     const plugin = Object.create(DataviewSerializerPlugin.prototype) as DataviewSerializerPlugin
     Object.assign(plugin, {
         app: {
@@ -291,25 +304,7 @@ const createProcessor = (options: ProcessHarnessOptions) => {
                 getFileCache: () => ({ frontmatter: undefined }),
                 getFirstLinkpathDest
             },
-            plugins: {
-                plugins: {
-                    dataview: {
-                        api: {
-                            tryQueryMarkdown,
-                            ...(options.indexedPaths
-                                ? {
-                                      index: {
-                                          initialized: true,
-                                          pages: new Map(
-                                              options.indexedPaths.map((path) => [path, {}])
-                                          )
-                                      }
-                                  }
-                                : {})
-                        }
-                    }
-                }
-            }
+            plugins: { plugins: { dataview: { api: dataviewApi } } }
         },
         settings: {
             ...createDefaultSettings(),
@@ -320,7 +315,31 @@ const createProcessor = (options: ProcessHarnessOptions) => {
         isDisabledOnDevice: () => false
     })
 
-    return { plugin, state, process, tryQueryMarkdown, getFirstLinkpathDest }
+    return { plugin, state, process, tryQueryMarkdown, getFirstLinkpathDest, dataviewApi }
+}
+
+/**
+ * What Obsidian adds to the globals and processFile relies on: String
+ * contains(), and window (for its timers)
+ */
+const installObsidianShims = (): void => {
+    if (!('contains' in String.prototype)) {
+        Object.defineProperty(String.prototype, 'contains', {
+            value: function (this: string, search: string): boolean {
+                return this.includes(search)
+            },
+            configurable: true,
+            writable: true
+        })
+    }
+    // `self` is Bun's global object (the same object as `globalThis`)
+    if (!('window' in self)) {
+        Object.defineProperty(self, 'window', {
+            value: self,
+            configurable: true,
+            writable: true
+        })
+    }
 }
 
 const previousBlock = (query: string): string =>
@@ -577,11 +596,13 @@ const createForcedUpdateHarness = (settings: {
                     return { name }
                 },
                 getMarkdownFiles: () => files
-            }
+            },
+            metadataCache: { on: (name: string) => ({ name }) }
         },
         settings: { ...createDefaultSettings(), showErrorNotifications: false, ...settings },
         filesToIgnoreFileEvents: new Set<string>(),
         recentlyUpdatedFiles: new Set<TFile>(),
+        indexWaitList: new IndexWaitList<TFile>(),
         registerEvent: () => {},
         scheduleUpdate: () => {},
         processFile: (file: TFile) => {
@@ -686,8 +707,7 @@ describe('DataviewSerializerPlugin forced updates', () => {
 })
 
 describe('DataviewSerializerPlugin.processFile before Dataview indexed the note (#103)', () => {
-    // String.prototype.contains and window come from the beforeAll of the
-    // unresolved FROM references block above (globals, set once per file)
+    beforeAll(installObsidianShims)
 
     const person = createFile('People/Jane Doe.md')
     const thisQuery = 'LIST FROM #type/media WHERE contains(cast, this.file.name)'
@@ -765,133 +785,167 @@ describe('DataviewSerializerPlugin.processFile before Dataview indexed the note 
     })
 })
 
-describe('DataviewSerializerPlugin.processRecentlyUpdatedFiles waits for the index (#103)', () => {
-    const page = (mtime: number) => ({ mtime })
-    const fileAt = (path: string, mtime: number): TFile =>
-        Object.assign(createFile(path), { stat: { mtime, ctime: 0, size: 0 } })
+describe('DataviewSerializerPlugin automatic updates wait for the Dataview index (#103)', () => {
+    beforeAll(installObsidianShims)
 
-    const createQueue = (
-        pages: Record<string, unknown>,
-        runResult: (file: TFile) => { awaitingIndex?: boolean } = () => ({})
-    ) => {
-        const processed: string[] = []
-        const reloaded: string[] = []
-        const scheduleUpdate = mock(() => {})
-        const plugin = Object.create(DataviewSerializerPlugin.prototype) as DataviewSerializerPlugin
-        Object.assign(plugin, {
-            app: {
-                plugins: {
-                    plugins: {
-                        dataview: {
-                            api: {
-                                index: {
-                                    initialized: true,
-                                    pages: new Map(Object.entries(pages)),
-                                    reload: (file: TFile) => {
-                                        reloaded.push(file.path)
-                                        return Promise.resolve()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            settings: { ...createDefaultSettings(), showErrorNotifications: false },
-            recentlyUpdatedFiles: new Set(),
-            indexDeferrals: new Map<string, number>(),
-            scheduleUpdate,
-            processFile: (file: TFile) => {
-                processed.push(file.path)
-                return Promise.resolve({
-                    filePath: file.path,
-                    errors: [],
-                    skipped: [],
-                    ...runResult(file)
-                })
-            }
+    const thisQuery = 'LIST FROM #type/media WHERE contains(cast, this.file.name)'
+    const otherQuery = 'LIST FROM #type/quote AND [[]]'
+    const fresh = (query: string): string =>
+        `<!-- QueryToSerialize: ${query} -->\n<!-- SerializedQuery: ${query} -->\n- [[Fresh]]\n\n<!-- SerializedQuery END -->\n`
+
+    /**
+     * A plugin whose automatic queue runs the real processing of one note,
+     * with a Dataview index the test controls
+     */
+    const createQueue = (content: string, options: { ignoredFolders?: string[] } = {}) => {
+        const note = Object.assign(createFile('People/Jane Doe.md'), {
+            stat: { mtime: 1000, ctime: 0, size: 0 }
         })
-        return { plugin, processed, reloaded, scheduleUpdate }
+        const harness = createProcessor({ content })
+        const { plugin } = harness
+        const pages = new Map<string, unknown>()
+        const reload = mock((_file: TFile) => Promise.resolve())
+        const clock = { now: 0 }
+        const scheduleUpdate = mock(() => {})
+        harness.dataviewApi['index'] = { initialized: true, pages, reload }
+        Object.assign(plugin.app.vault, {
+            getAbstractFileByPath: (path: string) => (path === note.path ? note : null)
+        })
+        Object.assign(plugin, {
+            settings: { ...plugin.settings, ignoredFolders: options.ignoredFolders ?? [] },
+            recentlyUpdatedFiles: new Set(),
+            indexWaitList: new IndexWaitList<TFile>(() => clock.now),
+            scheduleUpdate,
+            scheduleIndexWaitFallback: () => {}
+        })
+        /** Dataview indexes the note at its saved version */
+        const index = (): void => {
+            pages.set(note.path, { mtime: note.stat.mtime })
+        }
+        /** A file event, then the debounce */
+        const event = async (): Promise<void> => {
+            plugin.recentlyUpdatedFiles.add(note)
+            await plugin.processRecentlyUpdatedFiles()
+        }
+        /** The debounce runs what is queued */
+        const flush = async (): Promise<void> => {
+            await plugin.processRecentlyUpdatedFiles()
+        }
+        return { ...harness, note, index, event, flush, reload, clock, scheduleUpdate }
     }
 
-    it('processes the indexed notes and puts the others back in the queue', async () => {
-        const fresh = fileAt('Fresh.md', 1000)
-        const created = fileAt('New.md', 1000)
-        const { plugin, processed, scheduleUpdate } = createQueue({ 'Fresh.md': page(1000) })
-        plugin.recentlyUpdatedFiles.add(fresh)
-        plugin.recentlyUpdatedFiles.add(created)
+    it('does not run the queries of a note Dataview has not indexed', async () => {
+        const content = previousBlock(thisQuery)
+        const { plugin, state, tryQueryMarkdown, event, note } = createQueue(content)
 
-        await plugin.processRecentlyUpdatedFiles()
+        await event()
 
-        expect(processed).toEqual(['Fresh.md'])
-        expect([...plugin.recentlyUpdatedFiles]).toEqual([created])
-        expect(scheduleUpdate).toHaveBeenCalledTimes(1)
+        expect(tryQueryMarkdown).not.toHaveBeenCalled()
+        expect(state.content).toBe(content)
+        expect(plugin.indexWaitList.has(note.path)).toBe(true)
     })
 
-    it('defers a note saved after Dataview indexed it', async () => {
-        const edited = fileAt('A.md', 2000)
-        const { plugin, processed } = createQueue({ 'A.md': page(1000) })
-        plugin.recentlyUpdatedFiles.add(edited)
+    it('runs them once Dataview reports the note', async () => {
+        const { plugin, state, tryQueryMarkdown, event, index, flush, note, scheduleUpdate } =
+            createQueue(previousBlock(thisQuery))
+        await event()
 
-        await plugin.processRecentlyUpdatedFiles()
+        index()
+        plugin.onDataviewMetadataChange('update', note)
+        expect(scheduleUpdate).toHaveBeenCalled()
+        await flush()
 
-        expect(processed).toEqual([])
-        expect(plugin.recentlyUpdatedFiles.has(edited)).toBe(true)
+        expect(tryQueryMarkdown).toHaveBeenCalledTimes(1)
+        expect(state.content).toBe(fresh(thisQuery))
+        expect(plugin.indexWaitList.has(note.path)).toBe(false)
     })
 
-    it('asks Dataview to re-index from the second deferral, then processes the note anyway', async () => {
-        const created = fileAt('New.md', 1000)
-        const { plugin, processed, reloaded } = createQueue({})
-        plugin.recentlyUpdatedFiles.add(created)
+    it('ignores a Dataview event while Dataview still has no page for the note', async () => {
+        const { plugin, event, note, scheduleUpdate } = createQueue(previousBlock(thisQuery))
+        await event()
 
-        let rounds = 0
-        while (processed.length === 0 && rounds < 20) {
-            await plugin.processRecentlyUpdatedFiles()
-            rounds++
-        }
+        plugin.onDataviewMetadataChange('update', note)
 
-        expect(rounds).toBe(MAX_INDEX_DEFERRALS + 1)
-        expect(reloaded).toEqual(Array<string>(MAX_INDEX_DEFERRALS - 1).fill('New.md'))
-        expect(processed).toEqual(['New.md'])
-        expect(plugin.recentlyUpdatedFiles.size).toBe(0)
-        expect(plugin.indexDeferrals.size).toBe(0)
-    })
-
-    it('does not retry a note it gave up on, even when its run waited for the index', async () => {
-        const created = fileAt('New.md', 1000)
-        const { plugin, processed } = createQueue({}, () => ({ awaitingIndex: true }))
-        plugin.indexDeferrals.set('New.md', MAX_INDEX_DEFERRALS)
-        plugin.recentlyUpdatedFiles.add(created)
-
-        await plugin.processRecentlyUpdatedFiles()
-
-        expect(processed).toEqual(['New.md'])
-        expect(plugin.recentlyUpdatedFiles.size).toBe(0)
-    })
-
-    it('retries a note whose run skipped a query reading `this`, within the cap', async () => {
-        const note = fileAt('A.md', 1000)
-        const { plugin, scheduleUpdate } = createQueue({ 'A.md': page(1000) }, () => ({
-            awaitingIndex: true
-        }))
-        plugin.recentlyUpdatedFiles.add(note)
-
-        await plugin.processRecentlyUpdatedFiles()
-
-        expect(plugin.recentlyUpdatedFiles.has(note)).toBe(true)
-        expect(plugin.indexDeferrals.get('A.md')).toBe(1)
-        expect(scheduleUpdate).toHaveBeenCalledTimes(1)
-    })
-
-    it('clears the count after a run that did not wait for the index', async () => {
-        const note = fileAt('A.md', 1000)
-        const { plugin, scheduleUpdate } = createQueue({ 'A.md': page(1000) })
-        plugin.indexDeferrals.set('A.md', 3)
-        plugin.recentlyUpdatedFiles.add(note)
-
-        await plugin.processRecentlyUpdatedFiles()
-
-        expect(plugin.indexDeferrals.has('A.md')).toBe(false)
         expect(scheduleUpdate).not.toHaveBeenCalled()
+        expect(plugin.indexWaitList.has(note.path)).toBe(true)
+    })
+
+    it('forgets a waiting note that Dataview dropped', async () => {
+        const { plugin, event, note, scheduleUpdate } = createQueue(previousBlock(thisQuery))
+        await event()
+
+        plugin.onDataviewMetadataChange('delete', note)
+
+        expect(scheduleUpdate).not.toHaveBeenCalled()
+        expect(plugin.indexWaitList.has(note.path)).toBe(false)
+    })
+
+    it('queues every waiting note when Dataview finishes its first index', async () => {
+        const { plugin, event, scheduleUpdate } = createQueue(previousBlock(thisQuery))
+        await event()
+
+        plugin.onDataviewIndexReady()
+
+        expect(plugin.recentlyUpdatedFiles.size).toBe(1)
+        expect(scheduleUpdate).toHaveBeenCalled()
+        expect(plugin.indexWaitList.size).toBe(0)
+    })
+
+    it('after the fallback, runs the other queries, keeps waiting for `this`, and is not stopped by the cooldown', async () => {
+        const content = `${previousBlock(otherQuery)}\n${previousBlock(thisQuery)}`
+        const { plugin, state, tryQueryMarkdown, event, flush, index, note, reload, clock } =
+            createQueue(content)
+        await event()
+
+        // Dataview never reports the note: the fallback processes it anyway
+        clock.now = INDEX_WAIT_FALLBACK_MS
+        plugin.retryExpiredIndexWaits()
+        await flush()
+
+        expect(tryQueryMarkdown).toHaveBeenCalledTimes(1)
+        expect(state.content).toBe(`${fresh(otherQuery)}\n${previousBlock(thisQuery)}`)
+        // That write started the cooldown, Dataview was asked to index the note
+        expect(plugin.nextPossibleUpdates.has(note.path)).toBe(true)
+        expect(reload).toHaveBeenCalledTimes(1)
+        expect(plugin.indexWaitList.has(note.path)).toBe(true)
+
+        // Dataview indexes it: the retry is not throttled by the cooldown
+        index()
+        plugin.onDataviewMetadataChange('update', note)
+        await flush()
+
+        expect(state.content).toBe(`${fresh(otherQuery)}\n${fresh(thisQuery)}`)
+        expect(plugin.indexWaitList.has(note.path)).toBe(false)
+    })
+
+    it('processes a note Dataview has indexed without waiting', async () => {
+        const { plugin, state, event, index, note } = createQueue(previousBlock(thisQuery))
+        index()
+
+        await event()
+
+        expect(state.content).toBe(fresh(thisQuery))
+        expect(plugin.indexWaitList.has(note.path)).toBe(false)
+    })
+
+    it('does not make an excluded note wait', async () => {
+        const { plugin, tryQueryMarkdown, event, note } = createQueue(previousBlock(thisQuery), {
+            ignoredFolders: ['People/']
+        })
+
+        await event()
+
+        expect(tryQueryMarkdown).not.toHaveBeenCalled()
+        expect(plugin.indexWaitList.has(note.path)).toBe(false)
+    })
+
+    it('keeps a once-and-eject query reading `this` while the note is not indexed', async () => {
+        const content = `<!-- QueryToSerializeOnceAndEject: ${thisQuery} -->\n`
+        const { plugin, state, note } = createQueue(content)
+
+        const result = await plugin.processFile(note, true)
+
+        expect(state.content).toBe(content)
+        expect(result.awaitingIndex).toBe(true)
     })
 })

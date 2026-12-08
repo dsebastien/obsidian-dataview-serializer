@@ -95,9 +95,9 @@ Instead, changed files pile up in a list and the countdown restarts every time a
 
 Dataview indexes a note shortly after it is saved. A file event can reach the plugin first, especially for a note created or rewritten outside the editor (a script, a sync tool, another application). A query that reads its own note through `this` would then see an empty page: `this.file.name` is null, and a filter such as `contains(cast, this.file.name)` can match every note of your vault.
 
-So automatic updates wait for Dataview. A note that Dataview has not indexed at its saved version goes back in the list and is retried after the next 500 ms of quiet. From the second retry, the plugin asks Dataview to index it again. After six retries (a few seconds), the note is processed anyway, so a note Dataview never catches up on cannot be retried forever.
+So automatic updates wait for Dataview. A note that Dataview has not indexed at its saved version is left aside, and serialized as soon as Dataview reports that it indexed it. If Dataview never reports it within ten seconds, the note is serialized anyway.
 
-Even then, and for every kind of run (commands, refresh buttons, schedules), a query that uses `this` is not run while Dataview has no page for its note at all: it keeps its previous output, and a query never serialized stays empty. Queries that do not use `this` run as usual. `FROM [[]]` does not count as `this`: Dataview resolves it from the note's path.
+Even then, and for every kind of run (commands, refresh buttons, schedules), a query that uses `this` is not run while Dataview has no page for its note at all: it keeps its previous output, and a query never serialized stays empty. The plugin asks Dataview to index the note and serializes it once Dataview has. Queries that do not use `this` run as usual. `FROM [[]]` does not count as `this`: Dataview resolves it from the note's path. The "Scan and serialize Dataview queries in current file" command tells you when it had to leave such a query for later.
 
 ### Why the force-update debounce is longer
 

@@ -109,7 +109,7 @@ import { isDisabledOnDevice, setDisabledOnDevice } from './utils/device-disabled
 import { applyQueryTextVisibility } from './utils/query-text-visibility'
 import { findUnresolvedFromSources } from './utils/extract-from-sources.fn'
 import { referencesThis } from './utils/references-this.fn'
-import { nextDeferral, planIndexDeferrals } from './index-deferral'
+import { IndexWaitList } from './index-wait-list'
 import { RenameQueryUpdater } from './rename-query-updater'
 import { QueryValidator } from './query-validator'
 import { QueryValidationModal } from './ui/query-validation-modal'
@@ -367,10 +367,12 @@ export class DataviewSerializerPlugin extends Plugin {
      */
     recentlyUpdatedFiles: Set<TAbstractFile> = new Set<TAbstractFile>()
     /**
-     * Notes put back in the queue because Dataview had not indexed them at
-     * their saved version, and how many times (see `index-deferral.ts`)
+     * Notes an automatic update left for later because Dataview had not
+     * indexed them yet (see `index-wait-list.ts`)
      */
-    indexDeferrals: Map<string, number> = new Map<string, number>()
+    indexWaitList: IndexWaitList<TFile> = new IndexWaitList<TFile>()
+    /** Timer that processes the notes Dataview never reported (fallback) */
+    private indexWaitTimer: number | null = null
     /**
      * Event handler references for create, modify, rename events
      * Stored to allow unregistering when automatic updates are disabled
@@ -378,6 +380,8 @@ export class DataviewSerializerPlugin extends Plugin {
     private createEventRef: EventRef | null = null
     private modifyEventRef: EventRef | null = null
     private renameEventRef: EventRef | null = null
+    private dataviewMetadataChangeEventRef: EventRef | null = null
+    private dataviewIndexReadyEventRef: EventRef | null = null
 
     /**
      * Set of files to ignore during the next file event.
@@ -499,6 +503,84 @@ export class DataviewSerializerPlugin extends Plugin {
                 `${errors.length - MAX_ERROR_NOTIFICATIONS} more query error(s) occurred. Check console for details.`,
                 NOTICE_TIMEOUT
             )
+        }
+    }
+
+    /**
+     * Queue a note that waited for Dataview again. Its cooldown is cleared: a
+     * run that skipped a query reading `this` may have started one, and this
+     * retry must not be throttled away. No loop: a note waits only while
+     * Dataview has no current page for it.
+     */
+    private requeueAfterIndex(file: TFile): void {
+        if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
+            return
+        }
+        this.nextPossibleUpdates.delete(file.path)
+        this.recentlyUpdatedFiles.add(file)
+        this.scheduleUpdate()
+    }
+
+    /**
+     * Dataview indexed a note (`dataview:metadata-change`): when the note
+     * waits for it, queue it again. A deleted note is forgotten.
+     */
+    onDataviewMetadataChange(type: unknown, file: unknown): void {
+        if (!(file instanceof TFile) || !this.indexWaitList.has(file.path)) {
+            return
+        }
+        if (type === 'delete') {
+            this.indexWaitList.forget(file.path)
+            return
+        }
+        const dataviewApi = this.dataviewApi
+        // Only once Dataview really has a page: otherwise the run would skip
+        // the same queries and wait again
+        if (dataviewApi && !isNoteIndexed(dataviewApi, file.path)) {
+            return
+        }
+        const waiting = this.indexWaitList.take(file.path)
+        if (waiting) {
+            this.requeueAfterIndex(waiting)
+        }
+    }
+
+    /** Dataview finished its first index (`dataview:index-ready`): queue every waiting note */
+    onDataviewIndexReady(): void {
+        for (const file of this.indexWaitList.takeAll()) {
+            this.requeueAfterIndex(file)
+        }
+    }
+
+    /** Queue the notes Dataview never reported within `INDEX_WAIT_FALLBACK_MS` */
+    retryExpiredIndexWaits(): void {
+        this.indexWaitTimer = null
+        for (const file of this.indexWaitList.expired()) {
+            this.requeueAfterIndex(file)
+        }
+        this.scheduleIndexWaitFallback()
+    }
+
+    /** Arm the fallback timer for the next note whose wait ends, if none is armed */
+    private scheduleIndexWaitFallback(): void {
+        if (this.indexWaitTimer !== null) {
+            return
+        }
+        const deadline = this.indexWaitList.nextDeadline()
+        if (deadline === null) {
+            return
+        }
+        this.indexWaitTimer = window.setTimeout(
+            () => this.retryExpiredIndexWaits(),
+            Math.max(deadline - Date.now(), 0) + MINIMUM_MS_BETWEEN_EVENTS
+        )
+    }
+
+    /** Stop the fallback timer (automatic updates turned off, plugin unloaded) */
+    private clearIndexWaitFallback(): void {
+        if (this.indexWaitTimer !== null) {
+            window.clearTimeout(this.indexWaitTimer)
+            this.indexWaitTimer = null
         }
     }
 
@@ -657,64 +739,46 @@ export class DataviewSerializerPlugin extends Plugin {
         const updatedFiles = [...this.recentlyUpdatedFiles]
         this.recentlyUpdatedFiles.clear()
 
-        // Notes Dataview has not indexed at their saved version wait for the
-        // next debounce: their queries would read an outdated or empty `this` (#103)
+        // Notes Dataview has not indexed at their saved version wait until it
+        // reports them: their queries would read an outdated or empty `this` (#103)
         const dataviewApi = this.dataviewApi
-        const stalePaths = new Set(
-            dataviewApi
-                ? findStaleIndexedPaths(
-                      dataviewApi,
-                      updatedFiles.filter(
-                          (file): file is TFile =>
-                              file instanceof TFile && file.extension === MARKDOWN_FILE_EXTENSION
-                      )
-                  )
-                : []
+        const checkable = updatedFiles.filter(
+            (file): file is TFile =>
+                file instanceof TFile &&
+                file.extension === MARKDOWN_FILE_EXTENSION &&
+                this.app.vault.getAbstractFileByPath(file.path) === file &&
+                !this.isNoteExcludedFromProcessing(file)
         )
-        const plan = planIndexDeferrals(updatedFiles, stalePaths, this.indexDeferrals)
-        for (const file of plan.defer) {
-            this.recentlyUpdatedFiles.add(file)
-        }
-        if (dataviewApi) {
-            for (const file of plan.reindex) {
-                if (file instanceof TFile) {
-                    requestIndexReload(dataviewApi, file)
-                }
-            }
-        }
-        for (const file of plan.givenUp) {
-            log(
-                `Dataview has still not indexed [${file.path}] at its saved version; processing it anyway`,
-                'debug'
-            )
-        }
-        const givenUp = new Set(plan.givenUp)
+        const stalePaths = new Set(dataviewApi ? findStaleIndexedPaths(dataviewApi, checkable) : [])
+        const filesToProcess = updatedFiles.filter(
+            (file) =>
+                !(
+                    file instanceof TFile &&
+                    stalePaths.has(file.path) &&
+                    this.indexWaitList.shouldWait(file)
+                )
+        )
 
         const results = await processInBatches(
-            plan.process,
+            filesToProcess,
             (file) => this.processFile(file),
             5 // Process 5 files concurrently
         )
 
-        // A run that skipped a query reading `this` (note not indexed yet) is
-        // retried later, within the same cap; any other run clears the count
-        plan.process.forEach((file, i) => {
-            const result = results[i]
-            if (result?.awaitingIndex && !givenUp.has(file)) {
-                const decision = nextDeferral(file.path, this.indexDeferrals)
-                if (decision !== 'give-up') {
-                    this.recentlyUpdatedFiles.add(file)
-                    if (decision === 'defer-and-reindex' && dataviewApi && file instanceof TFile) {
-                        requestIndexReload(dataviewApi, file)
-                    }
+        // A run that skipped a query reading `this` waits for Dataview's events;
+        // any other run takes the note off the wait list
+        filesToProcess.forEach((file, i) => {
+            if (file instanceof TFile) {
+                const awaitingIndex = results[i]?.awaitingIndex === true
+                // Dataview still has no page for the note: it may have missed
+                // it, ask it to index the note (its event then queues it again)
+                if (awaitingIndex && dataviewApi) {
+                    requestIndexReload(dataviewApi, file)
                 }
-                return
+                this.indexWaitList.afterRun(file, awaitingIndex)
             }
-            this.indexDeferrals.delete(file.path)
         })
-        if (this.recentlyUpdatedFiles.size > 0) {
-            this.scheduleUpdate()
-        }
+        this.scheduleIndexWaitFallback()
 
         const skipped: SkippedQuery[] = []
         for (const result of results) {
@@ -950,6 +1014,12 @@ export class DataviewSerializerPlugin extends Plugin {
                 log(`Scanning and serializing Dataview queries in: ${activeFile.path}`, 'debug')
                 const result = await this.processFile(activeFile, true, undefined, true)
                 this.reportSkippedQueries(result.skipped, true)
+                if (result.awaitingIndex) {
+                    new Notice(
+                        `Dataview has not indexed "${activeFile.name}" yet: the queries that use \`this\` kept their previous output. Try again in a moment.`,
+                        NOTICE_TIMEOUT
+                    )
+                }
 
                 // Show error notifications if enabled
                 if (this.settings.showErrorNotifications && result.errors.length > 0) {
@@ -1604,6 +1674,8 @@ export class DataviewSerializerPlugin extends Plugin {
             this.registerEvent(this.createEventRef)
 
             this.renameEventRef = this.app.vault.on('rename', (file, oldPath) => {
+                // The note is queued under its new path below
+                this.indexWaitList.forget(oldPath)
                 this.recentlyUpdatedFiles.add(file)
                 this.scheduleUpdate()
                 // Moving a trigger away changes what the indexes read, too
@@ -1633,6 +1705,18 @@ export class DataviewSerializerPlugin extends Plugin {
             })
             this.registerEvent(this.modifyEventRef)
 
+            // Notes waiting for Dataview are queued again once it indexed them (#103)
+            this.dataviewMetadataChangeEventRef = this.app.metadataCache.on(
+                'dataview:metadata-change',
+                (type, file) => this.onDataviewMetadataChange(type, file)
+            )
+            this.registerEvent(this.dataviewMetadataChangeEventRef)
+            this.dataviewIndexReadyEventRef = this.app.metadataCache.on(
+                'dataview:index-ready',
+                () => this.onDataviewIndexReady()
+            )
+            this.registerEvent(this.dataviewIndexReadyEventRef)
+
             log('Event handlers registered for automatic updates', 'debug')
         })
     }
@@ -1653,6 +1737,15 @@ export class DataviewSerializerPlugin extends Plugin {
             this.app.vault.offref(this.renameEventRef)
             this.renameEventRef = null
         }
+        if (this.dataviewMetadataChangeEventRef) {
+            this.app.metadataCache.offref(this.dataviewMetadataChangeEventRef)
+            this.dataviewMetadataChangeEventRef = null
+        }
+        if (this.dataviewIndexReadyEventRef) {
+            this.app.metadataCache.offref(this.dataviewIndexReadyEventRef)
+            this.dataviewIndexReadyEventRef = null
+        }
+        this.clearIndexWaitFallback()
 
         log('Event handlers unregistered for automatic updates', 'debug')
     }
