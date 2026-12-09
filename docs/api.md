@@ -125,16 +125,17 @@ If the passes do not settle, that is if the last pass still wrote a note (the th
 const controller = new AbortController()
 const report = await api.refreshNotes(paths, {
     // After each note of each pass; a throw in it is logged and ignored
-    onProgress: ({ done, total, pass }) => console.log(`pass ${pass}: ${done}/${total}`),
+    onProgress: ({ done, total, pass, notes }) =>
+        console.log(`pass ${pass}: ${done}/${total} (${notes} notes in the call)`),
     signal: controller.signal // controller.abort() stops the refresh
 })
 // Notes this call refreshed, and notes it did not
 const notRefreshed = report.notes.filter((note) => note.outcome === 'stopped')
 ```
 
-- `onProgress({ done, total, pass })` runs after each note of each pass: `done` notes of this pass, `total` notes in this pass, `pass` from 1 to 3. Later passes only run the notes that need another run, so `total` can be smaller.
+- `onProgress({ done, total, pass, notes })` runs after each note of each pass: `done` notes of this pass, `total` notes in this pass, `pass` from 1 to 3, and `notes`, the number of distinct notes found for the call. Later passes only run the notes that need another run, so `total` can be smaller; `notes` never changes, so `done / notes` during pass 1 is a figure that only goes up.
 - The refresh gives control back to Obsidian after about 50 ms of work (typing, redraws and other plugins go on), so a long call does not freeze the app.
-- When `signal` aborts, no new note starts and no later pass runs. Notes already running finish: a note is never left half written. The report comes back, and each note this call did not refresh has the outcome `stopped`. When a pass wrote notes and the stop prevented the next one, the notes that ran are listed in `unsettledPaths`, as for any pass that did not settle. A signal already aborted when you call refreshes nothing and gives every found note the outcome `stopped`; an abort during the index wait does the same.
+- When `signal` aborts, no new note starts and no later pass runs. Notes already running finish: a note is never left half written. The report comes back, and each note this call did not refresh has the outcome `stopped`. One rule for what is still to do after a stop: a note that was never refreshed is `stopped`. When the call had written a note before the stop (any pass), every note with queries that ran, even in an earlier pass only, keeps its outcome and is listed in `unsettledPaths` (with the "Not settled" error), because it may list an older version of a note written later, and the stop gave it no further pass. So a caller refreshes again the notes that are `stopped` or in `unsettledPaths`. A signal already aborted when you call refreshes nothing and gives every found note the outcome `stopped`; an abort during the index wait does the same.
 - Without options, nothing changes.
 
 **When the outcome is `conflict`**, the note changed while it was refreshed (you, a sync, another plugin). Call `refreshNotes` again for that note.
