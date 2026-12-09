@@ -1,5 +1,15 @@
 # Release Notes
 
+## 3.10.0 (2026-12-09)
+
+### Features
+
+* **plugin:** add progress, pauses and stop to refreshNotes
+
+### Bug Fixes
+
+* **plugin:** mark every unsettled note after a refresh stop
+
 ## 3.9.1 (2026-12-08)
 
 ### Bug Fixes

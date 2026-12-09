@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.10.0](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.9.1...3.10.0) (2026-12-09)
+
+### Features
+
+* **plugin:** add progress, pauses and stop to refreshNotes ([02e0d4e](https://github.com/dsebastien/obsidian-dataview-serializer/commit/02e0d4ec722ab1d88d20923a30e38be5cdcbf13e))
+
+### Bug Fixes
+
+* **plugin:** mark every unsettled note after a refresh stop ([fc769e8](https://github.com/dsebastien/obsidian-dataview-serializer/commit/fc769e8869d2dad164d5f2d32aaa09392b8a5a85))
+
 ## [3.9.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.9.0...3.9.1) (2026-12-08)
 
 ### Bug Fixes
@@ -432,6 +442,7 @@ six command ids unchanged, and data.json byte-identical afterwards.
 ## [1.0.2](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.1...1.0.2) (2024-05-14)
 ## [1.0.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.0...1.0.1) (2024-05-14)
 ## 1.0.0 (2024-05-13)
+
 
 
 
