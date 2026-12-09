@@ -1713,3 +1713,174 @@ describe('DataviewSerializerPlugin.processFile keeps its behavior', () => {
         expect(contents.get('A.md')).toContain('- [[Fresh]]')
     })
 })
+
+describe('DataviewSerializerPlugin.refreshNotes options', () => {
+    const QUERY = 'LIST FROM #a'
+    const stale = block(QUERY, '- [[Old]]')
+    const staleNotes = (count: number): Record<string, string> =>
+        Object.fromEntries(Array.from({ length: count }, (_, i) => [`N${i + 1}.md`, stale]))
+    const pathsOf = (count: number): string[] =>
+        Array.from({ length: count }, (_, i) => `N${i + 1}.md`)
+
+    type Progress = { done: number; total: number; pass: number }
+
+    describe('progress', () => {
+        it('reports each note of each pass, with its pass number', async () => {
+            const { plugin } = createRefresher(staleNotes(3))
+            const calls: Progress[] = []
+
+            await plugin.refreshNotes(pathsOf(3), { onProgress: (p) => calls.push({ ...p }) })
+
+            // Pass 1 writes the three notes, so pass 2 runs them again
+            expect(calls).toEqual([
+                { done: 1, total: 3, pass: 1 },
+                { done: 2, total: 3, pass: 1 },
+                { done: 3, total: 3, pass: 1 },
+                { done: 1, total: 3, pass: 2 },
+                { done: 2, total: 3, pass: 2 },
+                { done: 3, total: 3, pass: 2 }
+            ])
+        })
+
+        it('counts a note given twice once, and only the notes that exist', async () => {
+            const { plugin } = createRefresher({ 'A.md': fresh(QUERY) })
+            const calls: Progress[] = []
+
+            await plugin.refreshNotes(['A.md', 'A.md', 'Missing.md'], {
+                onProgress: (p) => calls.push({ ...p })
+            })
+
+            expect(calls).toEqual([{ done: 1, total: 1, pass: 1 }])
+        })
+
+        it('is never broken by a callback that throws', async () => {
+            const withThrow = createRefresher(staleNotes(3))
+            const plain = createRefresher(staleNotes(3))
+            const onProgress = mock(() => {
+                throw new Error('callback failed')
+            })
+
+            const report = await withThrow.plugin.refreshNotes(pathsOf(3), { onProgress })
+            const expected = await plain.plugin.refreshNotes(pathsOf(3))
+
+            expect(onProgress).toHaveBeenCalledTimes(6)
+            expect(report).toEqual(expected)
+            expect(withThrow.contents.get('N3.md')).toBe(fresh(QUERY))
+        })
+    })
+
+    describe('fluid Obsidian', () => {
+        const withClock = (count: number, queryCostMs: number) => {
+            let clock = 0
+            const refresher = createRefresher(staleNotes(count), {
+                onQuery: () => {
+                    clock += queryCostMs
+                }
+            })
+            const yieldToEventLoop = mock(() => Promise.resolve())
+            Object.assign(refresher.plugin, { now: () => clock, yieldToEventLoop })
+            return { ...refresher, yieldToEventLoop }
+        }
+
+        it('gives control back after about 50 ms of work', async () => {
+            const { plugin, yieldToEventLoop } = withClock(10, 20)
+            const report = await plugin.refreshNotes(pathsOf(10), {})
+
+            expect(report.state).toBe('ready')
+            // 400 ms of work in all (two passes of 10 notes at 20 ms): it pauses, but not
+            // after every note (at most once per 50 ms of work)
+            expect(yieldToEventLoop.mock.calls.length).toBeGreaterThanOrEqual(2)
+            expect(yieldToEventLoop.mock.calls.length).toBeLessThanOrEqual(8)
+        })
+
+        it('does not pause during short work', async () => {
+            const { plugin, yieldToEventLoop } = withClock(10, 1)
+
+            await plugin.refreshNotes(pathsOf(10), {})
+
+            expect(yieldToEventLoop).not.toHaveBeenCalled()
+        })
+
+        it('keeps the call without options as it was (no pause, same report)', async () => {
+            const withOptions = createRefresher(staleNotes(3))
+            const plain = createRefresher(staleNotes(3))
+
+            expect(await withOptions.plugin.refreshNotes(pathsOf(3), {})).toEqual(
+                await plain.plugin.refreshNotes(pathsOf(3))
+            )
+        })
+    })
+
+    describe('stop', () => {
+        it('refreshes nothing when the signal is already aborted', async () => {
+            const { plugin, process, tryQueryMarkdown } = createRefresher(staleNotes(3))
+            const controller = new AbortController()
+            controller.abort()
+
+            const report = await plugin.refreshNotes([...pathsOf(3), 'Missing.md'], {
+                signal: controller.signal
+            })
+
+            expect(tryQueryMarkdown).not.toHaveBeenCalled()
+            expect(process).not.toHaveBeenCalled()
+            expect(outcomes(report)).toEqual([
+                ['N1.md', 'stopped'],
+                ['N2.md', 'stopped'],
+                ['N3.md', 'stopped'],
+                ['Missing.md', 'not-found']
+            ])
+        })
+
+        it('ends after the running notes, and names the notes it did not refresh', async () => {
+            const { plugin, contents } = createRefresher(staleNotes(12))
+            const controller = new AbortController()
+            let done = 0
+
+            const report = await plugin.refreshNotes(pathsOf(12), {
+                signal: controller.signal,
+                onProgress: () => {
+                    if (++done === 3) {
+                        controller.abort()
+                    }
+                }
+            })
+
+            const stopped = report.notes.filter((note) => note.outcome === 'stopped')
+            const refreshed = report.notes.filter((note) => note.outcome === 'updated')
+            expect(stopped.length).toBeGreaterThan(0)
+            expect(refreshed.length).toBeGreaterThanOrEqual(3)
+            expect(stopped.length + refreshed.length).toBe(12)
+            // Exactly the notes reported as refreshed hold the new output; the others are intact
+            for (const note of report.notes) {
+                expect(contents.get(note.path)).toBe(
+                    note.outcome === 'updated' ? fresh(QUERY) : stale
+                )
+                expect(note.writes).toBe(note.outcome === 'updated' ? 1 : 0)
+            }
+            expect(done).toBe(refreshed.length)
+        })
+
+        it('runs no further pass', async () => {
+            const { plugin, tryQueryMarkdown } = createRefresher(staleNotes(2))
+            const controller = new AbortController()
+
+            const report = await plugin.refreshNotes(pathsOf(2), {
+                signal: controller.signal,
+                onProgress: ({ done, total }) => {
+                    if (done === total) {
+                        controller.abort()
+                    }
+                }
+            })
+
+            // Pass 1 wrote both notes; pass 2 would run them again
+            expect(tryQueryMarkdown).toHaveBeenCalledTimes(2)
+            expect(outcomes(report)).toEqual([
+                ['N1.md', 'updated'],
+                ['N2.md', 'updated']
+            ])
+            // Not settled: nothing checked the notes against each other's writes
+            expect(report.unsettledPaths).toEqual(['N1.md', 'N2.md'])
+        })
+    })
+})

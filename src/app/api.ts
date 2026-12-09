@@ -39,6 +39,9 @@ export type RefreshState =
  *   placed in the note. The last pass wrote nothing; an earlier pass can have
  *   written the note, see `RefreshedNote.writes`
  * - 'not-run': the report state is not 'ready'
+ * - 'stopped': the call was stopped (`RefreshOptions.signal`) before this note
+ *   was refreshed: it was not touched by this call (an earlier pass of the same
+ *   call may have refreshed it, then the outcome is that pass's, not 'stopped')
  */
 export type RefreshOutcome =
     | 'updated'
@@ -49,6 +52,25 @@ export type RefreshOutcome =
     | 'conflict'
     | 'failed'
     | 'not-run'
+    | 'stopped'
+
+/** Options of `refreshNotes` */
+export interface RefreshOptions {
+    /**
+     * Called after each note of each pass, with the notes done in this pass,
+     * the notes of this pass, and the pass number (1 to 3). Pass 2 and 3 only
+     * run the notes that need another run, so `total` can shrink. A callback
+     * that throws is logged to the console and never stops the refresh.
+     */
+    onProgress?: (progress: { done: number; total: number; pass: number }) => void
+    /**
+     * Stops the refresh when it aborts: no note is started, no later pass
+     * runs, and the report comes back. Notes already running finish (a note is
+     * never written halfway). A note not refreshed by this call has the
+     * outcome 'stopped'. A signal already aborted refreshes nothing.
+     */
+    signal?: AbortSignal
+}
 
 /** A query that a refresh left untouched on purpose, and why */
 export interface RefreshSkippedQuery {
@@ -169,11 +191,16 @@ export interface DataviewSerializerApi {
      * wrote a note, runs another pass (at most 3) once Dataview indexed the
      * writes, so notes of one call that list each other are current.
      *
+     * Gives control back to Obsidian during the work (after about 50 ms
+     * without a pause), so that typing and redraws go on.
+     *
      * @param paths vault paths of the notes, matched exactly
+     * @param options `onProgress` to follow the work, `signal` to stop it (see
+     *        `RefreshOptions`)
      * @returns one entry per path, in input order; when the plugin is
      *          disabled on this device, Dataview is not loaded, or its index is
      *          loading or behind, nothing runs (see `RefreshState`)
      * @throws TypeError when `paths` is not an array
      */
-    refreshNotes(paths: string[]): Promise<RefreshReport>
+    refreshNotes(paths: string[], options?: RefreshOptions): Promise<RefreshReport>
 }
