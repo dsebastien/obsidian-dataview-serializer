@@ -113,7 +113,12 @@ import { IndexWaitList } from './index-wait-list'
 import { RenameQueryUpdater } from './rename-query-updater'
 import { QueryValidator } from './query-validator'
 import { QueryValidationModal } from './ui/query-validation-modal'
-import type { DataviewSerializerApi, RefreshReport, RefreshSkippedQuery } from './api'
+import type {
+    DataviewSerializerApi,
+    RefreshOptions,
+    RefreshReport,
+    RefreshSkippedQuery
+} from './api'
 import {
     DATAVIEWJS_OFF_SKIP_REASON,
     DUPLICATE_QUERY_SKIP_REASON,
@@ -435,7 +440,7 @@ export class DataviewSerializerPlugin extends Plugin {
                 ...(options?.paths !== undefined ? { paths: options.paths } : {})
             }),
         fixSelfReferences: (path, query) => this.queryValidator.fixSelfReferences(path, query),
-        refreshNotes: (paths) => this.refreshNotes(paths)
+        refreshNotes: (paths, options) => this.refreshNotes(paths, options)
     }
 
     /**
@@ -1771,52 +1776,68 @@ export class DataviewSerializerPlugin extends Plugin {
      * Refresh the serialized queries of the given notes now and report what
      * happened to each one. Backs `api.refreshNotes`; see `DataviewSerializerApi`.
      */
-    refreshNotes(paths: string[]): Promise<RefreshReport> {
+    refreshNotes(paths: string[], options?: RefreshOptions): Promise<RefreshReport> {
         // One resolver per call: it lists the vault at most once
         const resolveFile = createMarkdownFileResolver(this.app.vault)
-        return runNoteRefresh(paths, {
-            isDisabledOnDevice: () => this.isDisabledOnDevice(),
-            isDataviewLoaded: () => this.dataviewApi !== undefined,
-            isDataviewIndexReady: () => {
-                const dataviewApi = this.dataviewApi
-                return dataviewApi === undefined || isDataviewIndexReady(dataviewApi)
-            },
-            findStaleIndexedPaths: () => {
-                const dataviewApi = this.dataviewApi
-                return dataviewApi === undefined
-                    ? []
-                    : findStaleIndexedPaths(dataviewApi, this.app.vault.getMarkdownFiles())
-            },
-            reindex: (path) => {
-                const dataviewApi = this.dataviewApi
-                const file = this.app.vault.getFileByPath(path)
-                if (dataviewApi !== undefined && file !== null) {
-                    requestIndexReload(dataviewApi, file)
+        return runNoteRefresh(
+            paths,
+            {
+                isDisabledOnDevice: () => this.isDisabledOnDevice(),
+                isDataviewLoaded: () => this.dataviewApi !== undefined,
+                isDataviewIndexReady: () => {
+                    const dataviewApi = this.dataviewApi
+                    return dataviewApi === undefined || isDataviewIndexReady(dataviewApi)
+                },
+                findStaleIndexedPaths: () => {
+                    const dataviewApi = this.dataviewApi
+                    return dataviewApi === undefined
+                        ? []
+                        : findStaleIndexedPaths(dataviewApi, this.app.vault.getMarkdownFiles())
+                },
+                reindex: (path) => {
+                    const dataviewApi = this.dataviewApi
+                    const file = this.app.vault.getFileByPath(path)
+                    if (dataviewApi !== undefined && file !== null) {
+                        requestIndexReload(dataviewApi, file)
+                    }
+                },
+                sleep: (ms) => this.sleep(ms),
+                now: () => this.now(),
+                yieldToEventLoop: () => this.yieldToEventLoop(),
+                resolveFile,
+                refreshFile: async (file): Promise<FileRun> => {
+                    const run = await this.runFile(file, {
+                        force: true,
+                        isManualTrigger: false,
+                        refreshMode: true
+                    })
+                    return {
+                        status: run.status,
+                        written: run.written,
+                        errors: run.result.errors,
+                        skipped: [
+                            ...run.result.skipped.map((skip) => ({
+                                query: skip.query,
+                                reason: unresolvedSkipReason(skip.unresolved)
+                            })),
+                            ...run.otherSkipped
+                        ],
+                        ...(run.exception !== undefined ? { exception: run.exception } : {})
+                    }
                 }
             },
-            sleep: (ms) => this.sleep(ms),
-            resolveFile,
-            refreshFile: async (file): Promise<FileRun> => {
-                const run = await this.runFile(file, {
-                    force: true,
-                    isManualTrigger: false,
-                    refreshMode: true
-                })
-                return {
-                    status: run.status,
-                    written: run.written,
-                    errors: run.result.errors,
-                    skipped: [
-                        ...run.result.skipped.map((skip) => ({
-                            query: skip.query,
-                            reason: unresolvedSkipReason(skip.unresolved)
-                        })),
-                        ...run.otherSkipped
-                    ],
-                    ...(run.exception !== undefined ? { exception: run.exception } : {})
-                }
-            }
-        })
+            options
+        )
+    }
+
+    /** The current time in ms (the refresh API paces its work with it) */
+    private now(): number {
+        return performance.now()
+    }
+
+    /** Let the event loop run: input and redraws go on (the refresh API pauses with it) */
+    private yieldToEventLoop(): Promise<void> {
+        return new Promise((resolve) => window.setTimeout(resolve, 0))
     }
 
     /** Wait (the refresh API polls the Dataview index with it) */

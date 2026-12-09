@@ -74,7 +74,7 @@ await api.fixSelfReferences('People/Alice.md', 'LIST FROM [[Alice]]')
 
 Returns the number of queries changed: `0` when nothing matched, when the note is excluded (ignore flag, ignored folder), or when the plugin is disabled on this device.
 
-## `refreshNotes(paths)`
+## `refreshNotes(paths, options?)`
 
 Re-serializes the queries of the given notes now, and reports exactly what happened to each one. Made for tools that must know which notes are up to date before they use them, such as a publishing tool that refreshes the notes it is about to publish.
 
@@ -118,6 +118,24 @@ If the passes do not settle, that is if the last pass still wrote a note (the th
 - A note that changes on every run, for example one that shows the current time (`<!-- IQ: =date(now) -->`) or its own modification time. It writes in every pass, so it never settles, and it marks every note of its call that ran in the last pass. Refresh it alone, or refresh the other notes without it.
 
 **How long it can take.** Up to about 5 seconds of index wait before the first pass; then for each of up to 3 passes: the queries (a DataviewJS query stops after 5 seconds; a block or inline query has no time limit), any wait for other runs on the same note (no time limit), and an index wait of up to 30 seconds. A call that writes nothing runs one pass.
+
+**Progress, a smooth Obsidian, and stopping.** For a long list (thousands of notes) the second argument helps:
+
+```js
+const controller = new AbortController()
+const report = await api.refreshNotes(paths, {
+    // After each note of each pass; a throw in it is logged and ignored
+    onProgress: ({ done, total, pass }) => console.log(`pass ${pass}: ${done}/${total}`),
+    signal: controller.signal // controller.abort() stops the refresh
+})
+// Notes this call refreshed, and notes it did not
+const notRefreshed = report.notes.filter((note) => note.outcome === 'stopped')
+```
+
+- `onProgress({ done, total, pass })` runs after each note of each pass: `done` notes of this pass, `total` notes in this pass, `pass` from 1 to 3. Later passes only run the notes that need another run, so `total` can be smaller.
+- The refresh gives control back to Obsidian after about 50 ms of work (typing, redraws and other plugins go on), so a long call does not freeze the app.
+- When `signal` aborts, no new note starts and no later pass runs. Notes already running finish: a note is never left half written. The report comes back, and each note this call did not refresh has the outcome `stopped`. When a pass wrote notes and the stop prevented the next one, the notes that ran are listed in `unsettledPaths`, as for any pass that did not settle. A signal already aborted when you call refreshes nothing and gives every found note the outcome `stopped`; an abort during the index wait does the same.
+- Without options, nothing changes.
 
 **When the outcome is `conflict`**, the note changed while it was refreshed (you, a sync, another plugin). Call `refreshNotes` again for that note.
 
@@ -167,6 +185,7 @@ Outcomes (with several passes: the last pass's, and `updated` if any pass wrote)
 - `conflict`: the note changed during the refresh, so the write was refused and the newer version kept. Call again.
 - `failed`: a query failed, an output could not be put in its place, a stale result block follows a query, or an error occurred. The last pass wrote nothing; an earlier pass can have written the note, see `writes`. `errors` lists the failures; an error that is not tied to a query has `query: ''`.
 - `not-run`: `state` is not `ready`.
+- `stopped`: the `signal` of the call aborted before this note was refreshed. The note was not touched by this call.
 
 `writes` is how many times this call wrote the note's file: 0 when never, up to 3 with several passes, also when the final outcome is `failed`. Each write fires one file event.
 
