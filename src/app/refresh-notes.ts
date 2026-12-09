@@ -123,9 +123,9 @@ export interface RefreshNotesHost {
     /** Ask Dataview to index that note again (see `requestIndexReload`) */
     reindex(path: string): void
     sleep(ms: number): Promise<void>
-    /** The current time in milliseconds (monotonic); with `yieldToEventLoop`, paces the work */
+    /** The current time in milliseconds (monotonic; default `performance.now`), paces the work */
     now?(): number
-    /** Let the event loop run (input, redraws) before the refresh goes on */
+    /** Let the event loop run (input, redraws) before the refresh goes on (default: `setTimeout(0)`) */
     yieldToEventLoop?(): Promise<void>
     /** The Markdown note at exactly that vault path, or null (see `createMarkdownFileResolver`) */
     resolveFile(path: string): TFile | null
@@ -406,13 +406,14 @@ const reportProgress = (
     onProgress: RefreshOptions['onProgress'],
     done: number,
     total: number,
-    pass: number
+    pass: number,
+    notes: number
 ): void => {
     if (!onProgress) {
         return
     }
     try {
-        onProgress({ done, total, pass })
+        onProgress({ done, total, pass, notes })
     } catch (error) {
         log('refreshNotes: the onProgress callback threw', 'error', error)
     }
@@ -428,18 +429,22 @@ const runPass = async (
     host: RefreshNotesHost,
     files: TFile[],
     pass: number,
+    notes: number,
     { onProgress, signal }: RefreshOptions
 ): Promise<PassResult> => {
     const runs = new Map<string, FileRun>()
-    const now = host.now?.bind(host)
-    let lastPause = now?.() ?? 0
+    const now = host.now ? host.now.bind(host) : (): number => performance.now()
+    const pause = host.yieldToEventLoop
+        ? host.yieldToEventLoop.bind(host)
+        : (): Promise<void> => new Promise((resolve) => window.setTimeout(resolve, 0))
+    let lastPause = now()
     let next = 0
     const worker = async (): Promise<void> => {
         while (next < files.length && !signal?.aborted) {
-            if (now && host.yieldToEventLoop && now() - lastPause > YIELD_AFTER_WORK_MS) {
+            if (now() - lastPause > YIELD_AFTER_WORK_MS) {
                 // Claimed before the wait, so the other workers do not pause too
                 lastPause = now()
-                await host.yieldToEventLoop()
+                await pause()
                 continue
             }
             const file = files[next++]!
@@ -451,12 +456,19 @@ const runPass = async (
                 exception: errorMessage(error)
             }))
             runs.set(file.path, run)
-            reportProgress(onProgress, runs.size, files.length, pass)
+            reportProgress(onProgress, runs.size, files.length, pass, notes)
         }
     }
     await Promise.all(Array.from({ length: REFRESH_CONCURRENCY }, worker))
     return { runs, stopped: runs.size < files.length }
 }
+
+/** An entry for a note that was not processed */
+const missingNote = (
+    path: string,
+    outcome: 'not-found' | 'stopped',
+    resolvedPath: string | null
+): RefreshedNote => ({ path, resolvedPath, outcome, writes: 0, errors: [], skipped: [] })
 
 /**
  * Refresh the serialized queries of the given notes and report what happened
@@ -528,8 +540,24 @@ export async function runNoteRefresh(
     const unsettled = new Set<string>()
     let toRun = signal?.aborted ? [] : [...uniqueFiles.values()]
     let stopped = signal?.aborted === true
+    /* Marks the notes with queries that ran in any pass: a note listing another
+       one may hold an older version of it if no later pass checked the writes */
+    const markUnsettled = (): void => {
+        for (const path of uniqueFiles.keys()) {
+            const run = runsByPath.get(path)
+            if (run && !FINAL_STATUSES.has(run.status)) {
+                unsettled.add(path)
+            }
+        }
+    }
     for (let pass = 1; toRun.length > 0; pass++) {
-        const { runs, stopped: stoppedInPass } = await runPass(host, toRun, pass, options)
+        const { runs, stopped: stoppedInPass } = await runPass(
+            host,
+            toRun,
+            pass,
+            uniqueFiles.size,
+            options
+        )
         const writtenNow: string[] = []
         for (const [path, run] of runs) {
             runsByPath.set(path, run)
@@ -538,20 +566,12 @@ export async function runNoteRefresh(
                 writtenNow.push(path)
             }
         }
-        const ran = toRun.filter((file) => runs.has(file.path))
-        const markUnsettled = (): void => {
-            ran.forEach((file) => {
-                if (!FINAL_STATUSES.has(runsByPath.get(file.path)?.status ?? 'no-queries')) {
-                    unsettled.add(file.path)
-                }
-            })
-        }
 
-        // Stopped: no later pass. What a pass left unseen (its own writes, or
-        // the writes of the pass before it) makes the notes that ran not settled.
+        // Stopped: no later pass. Once the call wrote, the writes are unseen by
+        // the notes that did not run again, so every note that ran is not settled.
         if (stoppedInPass || signal?.aborted) {
             stopped = true
-            if (writtenNow.length > 0 || pass > 1) {
+            if (writes.size > 0) {
                 markUnsettled()
             }
             break
@@ -564,11 +584,10 @@ export async function runNoteRefresh(
         // writes, whether it changed or not (it can list a note written then)
         if (
             pass >= MAX_REFRESH_PASSES ||
-            (await waitForIndex(host, indexWaitTimeout(writtenNow.length), signal)).length > 0
+            (await waitForIndex(host, indexWaitTimeout(writtenNow.length), signal)).length > 0 ||
+            signal?.aborted
         ) {
-            if (signal?.aborted) {
-                stopped = true
-            }
+            stopped = signal?.aborted === true
             markUnsettled()
             break
         }
@@ -583,32 +602,22 @@ export async function runNoteRefresh(
         ...(unsettledPaths.length > 0 ? { unsettledPaths } : {}),
         notes: paths.map((path, index): RefreshedNote => {
             const file = filesByInput[index]
-            const run = file ? runsByPath.get(file.path) : undefined
-            return file && run
-                ? toRefreshedNote(
-                      path,
-                      file,
-                      run,
-                      writes.get(file.path) ?? 0,
-                      unsettled.has(file.path)
-                  )
-                : file && stopped
-                  ? {
-                        path,
-                        resolvedPath: file.path,
-                        outcome: 'stopped',
-                        writes: 0,
-                        errors: [],
-                        skipped: []
-                    }
-                  : {
-                        path,
-                        resolvedPath: null,
-                        outcome: 'not-found',
-                        writes: 0,
-                        errors: [],
-                        skipped: []
-                    }
+            if (!file) {
+                return missingNote(path, 'not-found', null)
+            }
+            const run = runsByPath.get(file.path)
+            if (run) {
+                return toRefreshedNote(
+                    path,
+                    file,
+                    run,
+                    writes.get(file.path) ?? 0,
+                    unsettled.has(file.path)
+                )
+            }
+            return stopped
+                ? missingNote(path, 'stopped', file.path)
+                : missingNote(path, 'not-found', null)
         })
     }
 }

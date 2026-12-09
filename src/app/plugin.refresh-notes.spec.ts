@@ -1722,7 +1722,7 @@ describe('DataviewSerializerPlugin.refreshNotes options', () => {
     const pathsOf = (count: number): string[] =>
         Array.from({ length: count }, (_, i) => `N${i + 1}.md`)
 
-    type Progress = { done: number; total: number; pass: number }
+    type Progress = { done: number; total: number; pass: number; notes: number }
 
     describe('progress', () => {
         it('reports each note of each pass, with its pass number', async () => {
@@ -1733,12 +1733,12 @@ describe('DataviewSerializerPlugin.refreshNotes options', () => {
 
             // Pass 1 writes the three notes, so pass 2 runs them again
             expect(calls).toEqual([
-                { done: 1, total: 3, pass: 1 },
-                { done: 2, total: 3, pass: 1 },
-                { done: 3, total: 3, pass: 1 },
-                { done: 1, total: 3, pass: 2 },
-                { done: 2, total: 3, pass: 2 },
-                { done: 3, total: 3, pass: 2 }
+                { done: 1, total: 3, pass: 1, notes: 3 },
+                { done: 2, total: 3, pass: 1, notes: 3 },
+                { done: 3, total: 3, pass: 1, notes: 3 },
+                { done: 1, total: 3, pass: 2, notes: 3 },
+                { done: 2, total: 3, pass: 2, notes: 3 },
+                { done: 3, total: 3, pass: 2, notes: 3 }
             ])
         })
 
@@ -1750,7 +1750,7 @@ describe('DataviewSerializerPlugin.refreshNotes options', () => {
                 onProgress: (p) => calls.push({ ...p })
             })
 
-            expect(calls).toEqual([{ done: 1, total: 1, pass: 1 }])
+            expect(calls).toEqual([{ done: 1, total: 1, pass: 1, notes: 1 }])
         })
 
         it('is never broken by a callback that throws', async () => {
@@ -1881,6 +1881,40 @@ describe('DataviewSerializerPlugin.refreshNotes options', () => {
             ])
             // Not settled: nothing checked the notes against each other's writes
             expect(report.unsettledPaths).toEqual(['N1.md', 'N2.md'])
+        })
+        it('marks every note that still needs a refresh after a stop in pass 2', async () => {
+            const { plugin } = createRefresher(staleNotes(12))
+            const controller = new AbortController()
+
+            const report = await plugin.refreshNotes(pathsOf(12), {
+                signal: controller.signal,
+                onProgress: ({ pass, done }) => {
+                    if (pass === 2 && done === 1) {
+                        controller.abort()
+                    }
+                }
+            })
+
+            // Pass 1 wrote them all; pass 2 did not reach every note
+            expect(outcomes(report).every(([, outcome]) => outcome === 'updated')).toBe(true)
+            expect(report.unsettledPaths).toEqual(pathsOf(12))
+        })
+
+        it('marks the notes when the stop comes during the index wait between passes', async () => {
+            const { plugin, sleep } = createRefresher(staleNotes(3), { simulateIndex: true })
+            const controller = new AbortController()
+            const indexing = sleep.getMockImplementation()!
+            Object.assign(plugin, {
+                sleep: mock(() => {
+                    controller.abort()
+                    return indexing()
+                })
+            })
+
+            const report = await plugin.refreshNotes(pathsOf(3), { signal: controller.signal })
+
+            expect(outcomes(report).every(([, outcome]) => outcome === 'updated')).toBe(true)
+            expect(report.unsettledPaths).toEqual(pathsOf(3))
         })
     })
 })

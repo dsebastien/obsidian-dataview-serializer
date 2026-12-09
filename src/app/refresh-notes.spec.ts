@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { beforeAll, describe, expect, it } from 'bun:test'
 import { TFile } from 'obsidian'
 import type { RefreshedNote, RefreshOutcome, RefreshState } from './api'
 import {
@@ -22,6 +22,12 @@ import {
     type FileRun,
     type RefreshNotesHost
 } from './refresh-notes'
+
+// The default pause uses window.setTimeout
+beforeAll(() => {
+    const scope = self as { window?: unknown }
+    scope.window ??= self
+})
 
 const createFile = (path: string, mtime?: number): TFile => {
     const name = path.split('/').pop() ?? path

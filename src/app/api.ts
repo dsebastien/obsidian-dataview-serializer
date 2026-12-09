@@ -58,16 +58,19 @@ export type RefreshOutcome =
 export interface RefreshOptions {
     /**
      * Called after each note of each pass, with the notes done in this pass,
-     * the notes of this pass, and the pass number (1 to 3). Pass 2 and 3 only
-     * run the notes that need another run, so `total` can shrink. A callback
+     * the notes of this pass, the pass number (1 to 3), and `notes`, the number
+     * of distinct notes found for the call (it never changes, so
+     * `done / notes` of pass 1 is the share of the call done). Pass 2 and 3
+     * only run the notes that need another run, so `total` can shrink. A callback
      * that throws is logged to the console and never stops the refresh.
      */
-    onProgress?: (progress: { done: number; total: number; pass: number }) => void
+    onProgress?: (progress: { done: number; total: number; pass: number; notes: number }) => void
     /**
      * Stops the refresh when it aborts: no note is started, no later pass
      * runs, and the report comes back. Notes already running finish (a note is
      * never written halfway). A note not refreshed by this call has the
-     * outcome 'stopped'. A signal already aborted refreshes nothing.
+     * outcome 'stopped'. After a stop, a note that ran but may list a note
+     * written later is in `RefreshReport.unsettledPaths`. A signal already aborted refreshes nothing.
      */
     signal?: AbortSignal
 }
