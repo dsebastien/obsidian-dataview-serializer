@@ -22,8 +22,30 @@ export const RENAME_BATCH_DELAY_MS = 1000
  */
 export const RENAME_SETTLE_RECHECK_MS = 3000
 
-/** Notes read concurrently per step while building the query reference index */
-export const QUERY_REFERENCE_INDEX_CHUNK_SIZE = 200
+/**
+ * The query reference index is built in the background, in small groups of
+ * notes with a pause after each one: its reads share Obsidian's file queue.
+ */
+export const QUERY_REFERENCE_INDEX_CHUNK_SIZE = 20
+export const QUERY_REFERENCE_INDEX_PAUSE_MS = 20
+
+/** Notes read per step once a rename waits for the index (no pauses either) */
+export const QUERY_REFERENCE_INDEX_URGENT_CHUNK_SIZE = 200
+
+/** Time given to Obsidian to start its own indexing before the build reads notes */
+export const QUERY_REFERENCE_INDEX_SETTLE_MS = 3000
+
+/** How often the build checks whether Obsidian has finished indexing */
+export const OBSIDIAN_INDEXING_POLL_MS = 1000
+
+/** The build waits for Obsidian's indexing this long in total, then reads anyway */
+export const OBSIDIAN_INDEXING_WAIT_MAX_MS = 10 * 60 * 1000
+
+/**
+ * The query reference cache is saved at most this often. Also during the first
+ * build, so an interrupted build goes on where it stopped.
+ */
+export const QUERY_REFERENCE_CACHE_SAVE_DELAY_MS = 2 * 60 * 1000
 
 export const DEFAULT_CANVAS_FILE_NAME = 'Canvas.md'
 export const MARKDOWN_FILE_EXTENSION = 'md'
@@ -37,6 +59,14 @@ export const MARKDOWN_FILE_EXTENSION = 'md'
  *   ---
  */
 export const IGNORE_FRONTMATTER_KEY = 'dataview_serializer_ignore'
+
+/**
+ * Key of the random name of this vault's query reference cache on this device
+ * (vault-scoped `localStorage`). The IndexedDB databases of every vault live
+ * side by side, so each vault needs a name of its own.
+ */
+export const QUERY_REFERENCE_CACHE_NAME_STORAGE_KEY =
+    'dataview-serializer-query-reference-cache-name'
 
 /**
  * Key used to persist the per-device "disable on this device" flag.
