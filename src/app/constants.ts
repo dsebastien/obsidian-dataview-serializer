@@ -42,10 +42,14 @@ export const OBSIDIAN_INDEXING_POLL_MS = 1000
 export const OBSIDIAN_INDEXING_WAIT_MAX_MS = 10 * 60 * 1000
 
 /**
- * The query reference cache is saved at most this often. Also during the first
- * build, so an interrupted build goes on where it stopped.
+ * The query reference cache is saved at most this often; more often during the
+ * build, so that an interrupted build goes on where it stopped.
  */
 export const QUERY_REFERENCE_CACHE_SAVE_DELAY_MS = 2 * 60 * 1000
+export const QUERY_REFERENCE_CACHE_BUILD_SAVE_DELAY_MS = 30 * 1000
+
+/** Without an answer from the storage after this long, every note is read */
+export const QUERY_REFERENCE_CACHE_LOAD_TIMEOUT_MS = 10 * 1000
 
 export const DEFAULT_CANVAS_FILE_NAME = 'Canvas.md'
 export const MARKDOWN_FILE_EXTENSION = 'md'

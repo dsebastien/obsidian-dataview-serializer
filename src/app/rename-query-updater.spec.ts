@@ -3,6 +3,7 @@ import { App, TFile, TFolder } from 'obsidian'
 import type { EventRef } from 'obsidian'
 import {
     OBSIDIAN_INDEXING_WAIT_MAX_MS,
+    QUERY_REFERENCE_CACHE_LOAD_TIMEOUT_MS,
     QUERY_REFERENCE_CACHE_SAVE_DELAY_MS,
     QUERY_REFERENCE_INDEX_CHUNK_SIZE,
     RENAME_BATCH_DELAY_MS
@@ -69,6 +70,8 @@ const createVault = (notes: Record<string, string>) => {
     const files = new Map<string, TFile>()
     const handlers = new Map<string, Set<(...args: unknown[]) => void>>()
     const reads: string[] = []
+    /** Replaced by a test to slow the reads down */
+    const gate = { read: (): Promise<void> => Promise.resolve() }
     const metadataCache = {
         inProgressTaskCount: 0 as number | undefined,
         getFirstLinkpathDest: (linkpath: string) =>
@@ -89,21 +92,27 @@ const createVault = (notes: Record<string, string>) => {
     }
     Object.entries(notes).forEach(([path, content]) => write(path, content, 1))
 
+    const on = (name: string, handler: (...args: unknown[]) => void) => {
+        const set = handlers.get(name) ?? new Set()
+        handlers.set(name, set.add(handler))
+        return { name, handler }
+    }
+    const offref = (ref: { name: string; handler: (...args: unknown[]) => void }) =>
+        handlers.get(ref.name)?.delete(ref.handler)
+
     const app = Object.assign(new App(), {
         metadataCache,
+        workspace: { on, offref },
         vault: {
-            on: (name: string, handler: (...args: unknown[]) => void) => {
-                const set = handlers.get(name) ?? new Set()
-                handlers.set(name, set.add(handler))
-                return { name, handler }
-            },
-            offref: (ref: { name: string; handler: (...args: unknown[]) => void }) =>
-                handlers.get(ref.name)?.delete(ref.handler),
+            on,
+            offref,
             getMarkdownFiles: () => [...files.values()],
             getFileByPath: (path: string) => files.get(path) ?? null,
-            cachedRead: (file: TFile) => {
+            cachedRead: async (file: TFile) => {
                 reads.push(file.path)
-                return Promise.resolve(contents.get(file) ?? '')
+                const content = contents.get(file) ?? ''
+                await gate.read()
+                return content
             },
             process: (file: TFile, change: (data: string) => string) => {
                 const before = contents.get(file) ?? ''
@@ -137,20 +146,21 @@ const createVault = (notes: Record<string, string>) => {
         app,
         metadataCache,
         reads,
+        gate,
+        emit,
+        listeners: () => [...handlers.values()].reduce((sum, set) => sum + set.size, 0),
         write,
         content: (path: string) => contents.get(fileAt(path)),
         rename: (oldPath: string, newPath: string) => move(fileAt(oldPath), newPath),
         renameFolder: (oldPath: string, newPath: string): void => {
             const folder = Object.assign(new TFolder(), { path: newPath })
-            // Only the folder event, as if the events of its notes came later or not at all
+            // Like Obsidian: the folder event, then one per note
+            emit('rename', folder, oldPath)
             for (const file of [...files.values()]) {
                 if (file.path.startsWith(`${oldPath}/`)) {
-                    files.delete(file.path)
-                    file.path = newPath + file.path.slice(oldPath.length)
-                    files.set(file.path, file)
+                    move(file, newPath + file.path.slice(oldPath.length))
                 }
             }
-            emit('rename', folder, oldPath)
         },
         remove: (path: string): void => {
             const file = files.get(path)
@@ -164,6 +174,8 @@ describe('RenameQueryUpdater index build', () => {
     let clock: FakeClock
     let saved: QueryReferenceCache
     let saves: number
+    let load: () => Promise<QueryReferenceCache>
+    let page: { visibilityState: string; listeners: Set<() => void> }
     const originals: Record<string, unknown> = {}
     const realNow = Date.now
 
@@ -171,11 +183,20 @@ describe('RenameQueryUpdater index build', () => {
         clock = new FakeClock()
         saved = new Map()
         saves = 0
+        load = () => Promise.resolve(structuredClone(saved))
+        page = { visibilityState: 'visible', listeners: new Set() }
         originals['window'] = Reflect.get(self, 'window')
         originals['sleep'] = Reflect.get(self, 'sleep')
         Reflect.set(self, 'window', {
             setTimeout: (run: () => void, delay: number) => clock.set(run, delay),
-            clearTimeout: (id: number) => clock.clear(id)
+            clearTimeout: (id: number) => clock.clear(id),
+            document: {
+                get visibilityState() {
+                    return page.visibilityState
+                },
+                addEventListener: (_name: string, run: () => void) => page.listeners.add(run),
+                removeEventListener: (_name: string, run: () => void) => page.listeners.delete(run)
+            }
         })
         Reflect.set(
             self,
@@ -200,7 +221,7 @@ describe('RenameQueryUpdater index build', () => {
             afterRewrite: () => Promise.resolve(),
             showErrorNotifications: () => false,
             cacheStore: {
-                load: () => Promise.resolve(structuredClone(saved)),
+                load: () => load(),
                 save: (cache) => {
                     saves++
                     saved = structuredClone(cache)
@@ -296,6 +317,7 @@ describe('RenameQueryUpdater index build', () => {
         await clock.advance(5000)
         expect(vault.reads).toHaveLength(3)
 
+        saved = new Map()
         const busy = createVault(notes)
         busy.metadataCache.inProgressTaskCount = 5
         createUpdater(busy).start()
@@ -357,9 +379,143 @@ describe('RenameQueryUpdater index build', () => {
             vault.write('Target.md', `text ${i}`, i)
             await clock.advance(2000)
         }
-        expect(saves).toBe(0)
-        await clock.advance(QUERY_REFERENCE_CACHE_SAVE_DELAY_MS)
+        // The end of the build saved once
         expect(saves).toBe(1)
+        await clock.advance(QUERY_REFERENCE_CACHE_SAVE_DELAY_MS)
+        expect(saves).toBe(2)
         expect(saved.get('Target.md')?.mtime).toBe(11)
+    })
+
+    it('saves when the build ends, without waiting for a stop', async () => {
+        createUpdater(createVault(notes)).start()
+        await clock.advance(10_000)
+        expect([...saved.keys()].sort()).toEqual(Object.keys(notes).sort())
+    })
+
+    it('saves pending changes when Obsidian quits or is hidden', async () => {
+        const vault = createVault(notes)
+        createUpdater(vault).start()
+        await clock.advance(10_000)
+
+        vault.write('Target.md', 'changed', 2)
+        await clock.advance(RENAME_BATCH_DELAY_MS + 100)
+        const tasks: Array<Promise<unknown>> = []
+        vault.emit('quit', { addPromise: (task: Promise<unknown>) => tasks.push(task) })
+        await Promise.all(tasks)
+        expect(saved.get('Target.md')?.mtime).toBe(2)
+
+        vault.write('Target.md', 'changed again', 3)
+        await clock.advance(RENAME_BATCH_DELAY_MS + 100)
+        page.listeners.forEach((run) => run())
+        expect(saved.get('Target.md')?.mtime).toBe(2)
+        page.visibilityState = 'hidden'
+        page.listeners.forEach((run) => run())
+        expect(saved.get('Target.md')?.mtime).toBe(3)
+    })
+
+    it('removes every listener and timer when it stops', async () => {
+        const vault = createVault(notes)
+        const updater = createUpdater(vault)
+        updater.start()
+        await clock.advance(10_000)
+        updater.stop()
+        expect(vault.listeners()).toBe(0)
+        expect(page.listeners.size).toBe(0)
+    })
+
+    it('reads every note when the storage never answers, and renames still work', async () => {
+        const vault = createVault(notes)
+        load = () => new Promise(() => {})
+        createUpdater(vault).start()
+        vault.rename('Target.md', 'Renamed.md')
+        await clock.advance(QUERY_REFERENCE_CACHE_LOAD_TIMEOUT_MS + 5000)
+        expect(vault.content('Index.md')).toBe(query('[[Renamed]]'))
+    })
+
+    it('keeps a complete cache when it stops during the load', async () => {
+        const vault = createVault(notes)
+        await runOnce(vault)
+        const complete = structuredClone(saved)
+        load = () =>
+            new Promise((resolve) => clock.set(() => resolve(structuredClone(complete)), 5000))
+        const updater = createUpdater(vault)
+        updater.start()
+        vault.write('Target.md', 'changed', 2)
+        await clock.advance(3000)
+        updater.stop()
+        await settle()
+        expect(saved).toEqual(complete)
+    })
+
+    it('reads a note again at the next start when it changed during its read', async () => {
+        const vault = createVault(notes)
+        vault.gate.read = () => new Promise((resolve) => clock.set(resolve, 500))
+        const updater = createUpdater(vault)
+        updater.start()
+        while (vault.reads.length === 0) {
+            await clock.advance(100)
+        }
+        // Written after the read got the old text, before the updater used it
+        vault.write('Index.md', query('[[Other target]]'), 2)
+        await clock.advance(600)
+        updater.stop()
+        await settle()
+        expect(saved.get('Index.md')?.mtime).toBe(1)
+        vault.gate.read = () => Promise.resolve()
+        vault.reads.length = 0
+
+        createUpdater(vault).start()
+        await clock.advance(60_000)
+        expect(vault.reads).toEqual(['Index.md'])
+    })
+
+    it('ignores a read that ends after the note was replaced', async () => {
+        const vault = createVault(notes)
+        vault.gate.read = () => new Promise((resolve) => clock.set(resolve, 500))
+        const updater = createUpdater(vault)
+        updater.start()
+        while (vault.reads.length === 0) {
+            await clock.advance(100)
+        }
+        vault.remove('Index.md')
+        vault.write('Index.md', 'another note', 5)
+        await clock.advance(600)
+        updater.stop()
+        await settle()
+        expect(saved.has('Index.md')).toBe(false)
+    })
+
+    it('ends a rename batch only after the reads in progress', async () => {
+        const vault = createVault({ 'Index.md': 'no query yet', 'Target.md': 'text' })
+        createUpdater(vault).start()
+        await clock.advance(10_000)
+        vault.gate.read = () => new Promise((resolve) => clock.set(resolve, 3000))
+        vault.write('Index.md', query('[[Target]]'), 2)
+        await clock.advance(RENAME_BATCH_DELAY_MS + 200)
+        vault.rename('Target.md', 'Renamed.md')
+        await clock.advance(10_000)
+        expect(vault.content('Index.md')).toBe(query('[[Renamed]]'))
+    })
+
+    it('stops reading while Obsidian indexes again, and paces its reads', async () => {
+        const count = QUERY_REFERENCE_INDEX_CHUNK_SIZE * 5
+        const vault = createVault(
+            Object.fromEntries(Array.from({ length: count }, (_, i) => [`Note ${i}.md`, 'text']))
+        )
+        createUpdater(vault).start()
+        await clock.advance(1000)
+        expect(vault.reads).toHaveLength(0)
+        while (vault.reads.length === 0) {
+            await clock.advance(5)
+        }
+        expect(vault.reads).toHaveLength(QUERY_REFERENCE_INDEX_CHUNK_SIZE)
+
+        vault.metadataCache.inProgressTaskCount = 3
+        await clock.advance(30_000)
+        expect(vault.reads).toHaveLength(QUERY_REFERENCE_INDEX_CHUNK_SIZE)
+
+        vault.rename('Note 0.md', 'Renamed.md')
+        await clock.advance(RENAME_BATCH_DELAY_MS + 1000)
+        expect(new Set(vault.reads).size).toBe(count)
     })
 })
