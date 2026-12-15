@@ -3,11 +3,22 @@ import type { App, EventRef, TAbstractFile } from 'obsidian'
 import {
     MARKDOWN_FILE_EXTENSION,
     NOTICE_TIMEOUT,
+    OBSIDIAN_INDEXING_POLL_MS,
+    OBSIDIAN_INDEXING_WAIT_MAX_MS,
+    QUERY_REFERENCE_CACHE_SAVE_DELAY_MS,
     QUERY_REFERENCE_INDEX_CHUNK_SIZE,
+    QUERY_REFERENCE_INDEX_PAUSE_MS,
+    QUERY_REFERENCE_INDEX_SETTLE_MS,
+    QUERY_REFERENCE_INDEX_URGENT_CHUNK_SIZE,
     RENAME_BATCH_DELAY_MS,
     RENAME_SETTLE_RECHECK_MS
 } from './constants'
 import { log } from '../utils/log'
+import type {
+    NoteStamp,
+    QueryReferenceCache,
+    QueryReferenceCacheStore
+} from './utils/query-reference-cache'
 import { QueryReferenceIndex } from './utils/query-reference-index'
 import {
     buildRenameUpdateNotice,
@@ -29,6 +40,8 @@ export interface RenameQueryUpdaterHost {
     /** Called with the notes the updater rewrote (to refresh their serialized output) */
     afterRewrite(files: TFile[]): Promise<void>
     showErrorNotifications(): boolean
+    /** Keeps the index between two starts, so a start only reads the changed notes (#106) */
+    cacheStore: QueryReferenceCacheStore
 }
 
 /** Outcome of one rename batch */
@@ -37,15 +50,28 @@ export interface RenameBatchResult {
     notesUpdated: TFile[]
 }
 
+/**
+ * True while Obsidian still has notes to index. `inProgressTaskCount` is not
+ * part of the public API: without it, the build only relies on its pauses.
+ */
+const isObsidianIndexing = (app: App): boolean => {
+    const { inProgressTaskCount } = app.metadataCache as { inProgressTaskCount?: unknown }
+    return typeof inProgressTaskCount === 'number' && inProgressTaskCount > 0
+}
+
 const isMarkdownFile = (file: TAbstractFile): file is TFile =>
     file instanceof TFile && file.extension === MARKDOWN_FILE_EXTENSION
 
 /**
  * Rewrites query references when notes or folders are renamed (#87).
  *
- * - Index: {@link QueryReferenceIndex}, built in the background once started
- *   (chunks of `cachedRead`), then kept current from create/modify/delete/
- *   rename events. Modified notes are re-read after a short debounce.
+ * - Index: {@link QueryReferenceIndex}, built in the background once started,
+ *   then kept current from create/modify/delete/rename events. Modified notes
+ *   are re-read after a short debounce.
+ * - Start (#106): notes unchanged since the saved cache (same modification
+ *   date and size) are not read. The others are read in small chunks, once
+ *   Obsidian has finished its own indexing, which uses the same file queue. A
+ *   rename batch that waits for the index ends the waits and the pauses.
  * - Batching: rename events are collected and processed once the vault has
  *   been quiet for {@link RENAME_BATCH_DELAY_MS}. A folder rename fires one
  *   event per descendant plus one for the folder; they become one batch, and
@@ -60,6 +86,14 @@ export class RenameQueryUpdater {
     private eventRefs: EventRef[] = []
     private running = false
     private indexBuild: Promise<void> = Promise.resolve()
+    /** Bumped by start and stop, so work of an earlier run can tell it is outdated */
+    private runId = 0
+    /** A rename batch waits for the index: no more waits nor pauses in the build */
+    private indexIsUrgent = false
+
+    /** State of each note when it was last read; saved with its references */
+    private readonly stamps = new Map<string, NoteStamp>()
+    private cacheSaveTimer: number | null = null
 
     private pendingRenames: RenameOperation[] = []
     private batchTimer: number | null = null
@@ -83,6 +117,8 @@ export class RenameQueryUpdater {
             return
         }
         this.running = true
+        this.runId++
+        this.indexIsUrgent = false
         const { vault } = this.host.app
 
         this.eventRefs = [
@@ -91,12 +127,13 @@ export class RenameQueryUpdater {
             vault.on('create', (file) => this.scheduleReindex(file)),
             vault.on('delete', (file) => {
                 this.index.remove(file.path)
+                this.forgetStamps(file)
                 this.pendingReindex.delete(file.path)
             })
         ]
         this.eventRefs.forEach((ref) => this.host.registerEvent(ref))
 
-        this.indexBuild = this.buildIndex()
+        this.indexBuild = this.buildIndex(this.runId)
     }
 
     /** Stop listening and drop the index and any pending batch */
@@ -105,6 +142,7 @@ export class RenameQueryUpdater {
             return
         }
         this.running = false
+        this.runId++
         this.eventRefs.forEach((ref) => this.host.app.vault.offref(ref))
         this.eventRefs = []
         if (this.batchTimer !== null) {
@@ -115,44 +153,164 @@ export class RenameQueryUpdater {
             window.clearTimeout(this.reindexTimer)
             this.reindexTimer = null
         }
+        if (this.cacheSaveTimer !== null) {
+            window.clearTimeout(this.cacheSaveTimer)
+            this.cacheSaveTimer = null
+            void this.host.cacheStore.save(this.snapshot())
+        }
         this.pendingRenames = []
         this.pendingReindex.clear()
         this.index.clear()
+        this.stamps.clear()
     }
 
-    private async buildIndex(): Promise<void> {
+    private async buildIndex(runId: number): Promise<void> {
         const startedAt = Date.now()
-        const files = this.host.app.vault.getMarkdownFiles()
+        const cache = await this.host.cacheStore.load()
+        if (this.runId !== runId) {
+            return
+        }
 
-        for (let i = 0; i < files.length; i += QUERY_REFERENCE_INDEX_CHUNK_SIZE) {
-            if (!this.running) {
-                return
-            }
-            await Promise.all(
-                files
-                    .slice(i, i + QUERY_REFERENCE_INDEX_CHUNK_SIZE)
-                    .map((file) => this.reindex(file))
-            )
-            // Yield so that a large vault never blocks the UI
-            await sleep(0)
+        const files = this.host.app.vault.getMarkdownFiles()
+        const filesToRead = files.filter((file) => !this.restoreFromCache(file, cache))
+        if ([...cache.keys()].some((path) => !this.stamps.has(path))) {
+            // Notes deleted or changed since: the saved cache is outdated
+            this.scheduleCacheSave()
+        }
+
+        if (filesToRead.length > 0) {
+            await this.readInBackground(filesToRead, runId)
+        }
+        if (this.runId !== runId) {
+            return
         }
 
         log(
-            `Query reference index built in ${Date.now() - startedAt}ms: ${files.length} notes read, ${this.index.noteCount} with references (${this.index.referenceCount} distinct)`,
+            `Query reference index built in ${Date.now() - startedAt}ms: ${filesToRead.length} of ${files.length} notes read, ${this.index.noteCount} with references (${this.index.referenceCount} distinct)`,
             'debug'
         )
     }
 
+    /** Use the saved references of a note that did not change. False: it must be read. */
+    private restoreFromCache(file: TFile, cache: QueryReferenceCache): boolean {
+        if (this.stamps.has(file.path)) {
+            // Read since the start, after an event
+            return true
+        }
+        const cached = cache.get(file.path)
+        if (!cached || cached.mtime !== file.stat.mtime || cached.size !== file.stat.size) {
+            return false
+        }
+        this.index.restore(file.path, cached.keys)
+        this.stamps.set(file.path, { mtime: cached.mtime, size: cached.size })
+        return true
+    }
+
+    private async readInBackground(files: TFile[], runId: number): Promise<void> {
+        const waitDeadline = Date.now() + OBSIDIAN_INDEXING_WAIT_MAX_MS
+        await this.pause(QUERY_REFERENCE_INDEX_SETTLE_MS, runId)
+
+        let next = 0
+        while (next < files.length) {
+            while (
+                this.runId === runId &&
+                !this.indexIsUrgent &&
+                isObsidianIndexing(this.host.app) &&
+                Date.now() < waitDeadline
+            ) {
+                await sleep(OBSIDIAN_INDEXING_POLL_MS)
+            }
+            if (this.runId !== runId) {
+                return
+            }
+
+            const chunkSize = this.indexIsUrgent
+                ? QUERY_REFERENCE_INDEX_URGENT_CHUNK_SIZE
+                : QUERY_REFERENCE_INDEX_CHUNK_SIZE
+            await Promise.all(files.slice(next, next + chunkSize).map((file) => this.reindex(file)))
+            next += chunkSize
+            // Yield so that a large vault never blocks the UI
+            await sleep(this.indexIsUrgent ? 0 : QUERY_REFERENCE_INDEX_PAUSE_MS)
+        }
+    }
+
+    /** Wait, in steps, until the time is over, a rename needs the index, or the run ends */
+    private async pause(duration: number, runId: number): Promise<void> {
+        const step = 100
+        for (let waited = 0; waited < duration; waited += step) {
+            if (this.runId !== runId || this.indexIsUrgent) {
+                return
+            }
+            await sleep(step)
+        }
+    }
+
     private async reindex(file: TFile): Promise<void> {
+        const runId = this.runId
+        // Before the read: a change during the read gives another stamp, so the
+        // note is read again (by its modify event, or at the next start)
+        const stamp: NoteStamp = { mtime: file.stat.mtime, size: file.stat.size }
         try {
             const content = await this.host.app.vault.cachedRead(file)
             // Read the path after the await: the note may have been renamed meanwhile
-            if (this.running && this.host.app.vault.getFileByPath(file.path) === file) {
+            if (this.runId === runId && this.host.app.vault.getFileByPath(file.path) === file) {
                 this.index.update(file.path, content)
+                this.stamps.set(file.path, stamp)
+                this.scheduleCacheSave()
             }
         } catch (error) {
             log(`Could not index the queries of [${file.path}]`, 'warn', error)
         }
+    }
+
+    /** Forget a deleted note, or every note under a deleted folder */
+    private forgetStamps(file: TAbstractFile): void {
+        if (file instanceof TFolder) {
+            for (const path of [...this.stamps.keys()]) {
+                if (path.startsWith(`${file.path}/`)) {
+                    this.stamps.delete(path)
+                }
+            }
+        } else if (!this.stamps.delete(file.path)) {
+            return
+        }
+        this.scheduleCacheSave()
+    }
+
+    /** Follow a rename, which changes neither the date nor the size of the notes */
+    private moveStamps(file: TAbstractFile, oldPath: string): void {
+        const oldPaths =
+            file instanceof TFolder
+                ? [...this.stamps.keys()].filter((path) => path.startsWith(`${oldPath}/`))
+                : [oldPath]
+        for (const path of oldPaths) {
+            const stamp = this.stamps.get(path)
+            if (stamp) {
+                this.stamps.delete(path)
+                this.stamps.set(file.path + path.slice(oldPath.length), stamp)
+                this.scheduleCacheSave()
+            }
+        }
+    }
+
+    /** Save the cache later; changes until then are part of the same save */
+    private scheduleCacheSave(): void {
+        if (this.cacheSaveTimer !== null || !this.running) {
+            return
+        }
+        this.cacheSaveTimer = window.setTimeout(() => {
+            this.cacheSaveTimer = null
+            void this.host.cacheStore.save(this.snapshot())
+        }, QUERY_REFERENCE_CACHE_SAVE_DELAY_MS)
+    }
+
+    /** Every note read so far, with what the index knows about it */
+    private snapshot(): QueryReferenceCache {
+        const cache: QueryReferenceCache = new Map()
+        for (const [path, stamp] of this.stamps) {
+            cache.set(path, { ...stamp, keys: this.index.keysOf(path) })
+        }
+        return cache
     }
 
     private scheduleReindex(file: TAbstractFile): void {
@@ -184,6 +342,7 @@ export class RenameQueryUpdater {
     private onRename(file: TAbstractFile, oldPath: string): void {
         this.renameEventCount++
         this.index.rename(oldPath, file.path)
+        this.moveStamps(file, oldPath)
         if (this.pendingReindex.delete(oldPath)) {
             this.pendingReindex.add(file.path)
         }
@@ -220,6 +379,7 @@ export class RenameQueryUpdater {
             return result
         }
 
+        this.indexIsUrgent = true
         await this.indexBuild
         await this.flushReindex()
 
@@ -335,6 +495,7 @@ export class RenameQueryUpdater {
         if (newContent === null) {
             return null
         }
+        // The stamp is now outdated: the modify event reads the note again
         this.index.update(file.path, newContent)
         log(`Updated ${queriesUpdated} query(ies) in [${path}] after a rename`, 'info')
         return { file, queriesUpdated }

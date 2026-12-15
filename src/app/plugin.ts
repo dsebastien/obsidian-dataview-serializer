@@ -108,6 +108,10 @@ import { serializeDataviewJSQuery } from './utils/serialize-dataviewjs-query.fn'
 import { isDisabledOnDevice, setDisabledOnDevice } from './utils/device-disabled'
 import { applyQueryTextVisibility } from './utils/query-text-visibility'
 import { findUnresolvedFromSources } from './utils/extract-from-sources.fn'
+import {
+    getCacheDatabaseName,
+    IndexedDbQueryReferenceCacheStore
+} from './utils/query-reference-cache'
 import { referencesThis } from './utils/references-this.fn'
 import { IndexWaitList } from './index-wait-list'
 import { RenameQueryUpdater } from './rename-query-updater'
@@ -413,7 +417,8 @@ export class DataviewSerializerPlugin extends Plugin {
         isNoteExcluded: (file) => this.isNoteExcludedFromProcessing(file),
         beforeWrite: (file) => this.markAsPluginWrite(file.path),
         afterRewrite: (files) => this.refreshAfterQueryRewrite(files),
-        showErrorNotifications: () => this.settings.showErrorNotifications
+        showErrorNotifications: () => this.settings.showErrorNotifications,
+        cacheStore: new IndexedDbQueryReferenceCacheStore(() => getCacheDatabaseName(this.app))
     })
 
     /**

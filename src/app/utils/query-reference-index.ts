@@ -59,6 +59,16 @@ export class QueryReferenceIndex {
         return this.notesByKey.size
     }
 
+    /** The reference keys of a note, for the cache kept between two starts */
+    keysOf(notePath: string): string[] {
+        return [...(this.keysByNote.get(notePath) ?? [])]
+    }
+
+    /** Index an unchanged note from the keys `keysOf` gave earlier */
+    restore(notePath: string, keys: string[]): void {
+        this.setKeys(notePath, new Set(keys))
+    }
+
     /** (Re)index a note from its full content */
     update(notePath: string, content: string): void {
         this.setKeys(notePath, collectReferenceKeys(content))
