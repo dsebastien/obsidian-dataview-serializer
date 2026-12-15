@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.10.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.10.0...3.10.1) (2026-12-15)
+
+### Bug Fixes
+
+* **plugin:** keep the rename index between starts instead of reading the vault ([326ff2c](https://github.com/dsebastien/obsidian-dataview-serializer/commit/326ff2c5e60b887e03585c34a077be2ae0500275)), closes [#106](https://github.com/dsebastien/obsidian-dataview-serializer/issues/106)
+* **plugin:** make the rename index cache safe for folders, short sessions and slow storage ([429ac19](https://github.com/dsebastien/obsidian-dataview-serializer/commit/429ac19299001e8403008933e9a7f83f82243223))
+
 ## [3.10.0](https://github.com/dsebastien/obsidian-dataview-serializer/compare/3.9.1...3.10.0) (2026-12-09)
 
 ### Features
@@ -442,6 +449,7 @@ six command ids unchanged, and data.json byte-identical afterwards.
 ## [1.0.2](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.1...1.0.2) (2024-05-14)
 ## [1.0.1](https://github.com/dsebastien/obsidian-dataview-serializer/compare/1.0.0...1.0.1) (2024-05-14)
 ## 1.0.0 (2024-05-13)
+
 
 
 

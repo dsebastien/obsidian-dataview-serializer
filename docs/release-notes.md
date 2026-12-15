@@ -1,5 +1,12 @@
 # Release Notes
 
+## 3.10.1 (2026-12-15)
+
+### Bug Fixes
+
+* **plugin:** keep the rename index between starts instead of reading the vault
+* **plugin:** make the rename index cache safe for folders, short sessions and slow storage
+
 ## 3.10.0 (2026-12-09)
 
 ### Features
