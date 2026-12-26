@@ -129,6 +129,18 @@ describe('resolvePathPlaceholders', () => {
             // YYYY is a protected date-fns token and throws
             expect(resolvePathPlaceholders('{{date:YYYY}}', REFERENCE_DATE)).toBe('{{date:YYYY}}')
         })
+
+        it('should leave the placeholder untouched when the offset leaves the valid date range', () => {
+            expect(resolvePathPlaceholders('{{year+99999999}}', REFERENCE_DATE)).toBe(
+                '{{year+99999999}}'
+            )
+            expect(resolvePathPlaceholders('Daily/{{date-99999999999}}', REFERENCE_DATE)).toBe(
+                'Daily/{{date-99999999999}}'
+            )
+            expect(resolvePathPlaceholders('{{year+99999999:yyyy}}', REFERENCE_DATE)).toBe(
+                '{{year+99999999:yyyy}}'
+            )
+        })
     })
 
     describe('inputs without placeholders', () => {

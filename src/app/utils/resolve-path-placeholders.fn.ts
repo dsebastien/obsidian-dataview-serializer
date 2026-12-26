@@ -133,17 +133,21 @@ export const resolvePathPlaceholders = (
                 return match
             }
 
-            const date =
-                offset === 0 ? referenceDate : shiftDate(referenceDate, placeholder.unit, offset)
-
-            if (customFormat === undefined || customFormat.trim().length === 0) {
-                return placeholder.render(date)
-            }
-
             try {
+                const date =
+                    offset === 0
+                        ? referenceDate
+                        : shiftDate(referenceDate, placeholder.unit, offset)
+
+                if (customFormat === undefined || customFormat.trim().length === 0) {
+                    return placeholder.render(date)
+                }
+
                 return format(date, customFormat)
             } catch {
-                // Invalid date-fns format string: keep the placeholder as-is
+                // Invalid date-fns format string, or an offset so large that the
+                // shifted date is invalid (`format` throws on it): keep the
+                // placeholder as-is
                 return match
             }
         }
