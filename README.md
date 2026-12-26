@@ -42,7 +42,7 @@ If the plugin isn't listed in the community catalog yet (or you want a specific 
 
 ## Documentation
 
-You can find the documentation [here](https://developassion.gitbook.io/obsidian-dataview-serializer).
+You can find the documentation [here](https://dsebastien.github.io/obsidian-dataview-serializer/).
 
 <!-- other-plugins:start -->
 
